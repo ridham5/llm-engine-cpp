@@ -4,19 +4,20 @@
 #include <cmath>
 #include <stdexcept>
 
-KvCache::KvCache(const Config& c)
-    : layers_(c.n_layers),
-      seq_len_(c.seq_len),
-      kv_dim_(c.kv_dim()),
-      keys_(static_cast<size_t>(layers_) * seq_len_ * kv_dim_),
-      values_(keys_.size()) {}
+void KvCache::reserve_tokens(int count) {
+    const size_t size = static_cast<size_t>(count) * kv_dim_;
+    if (keys_[0].size() >= size) return;
+    for (auto& layer : keys_) layer.resize(size);
+    for (auto& layer : values_) layer.resize(size);
+}
 
 void KvCache::copy_from(const KvCache& other, int count) {
     if (&other == this) return;
+    reserve_tokens(count);
     const size_t size = static_cast<size_t>(count) * kv_dim_;
-    for (int l = 0; l < layers_; ++l) {
-        std::copy_n(other.keys_.data() + at(l, 0), size, keys_.data() + at(l, 0));
-        std::copy_n(other.values_.data() + at(l, 0), size, values_.data() + at(l, 0));
+    for (size_t l = 0; l < keys_.size(); ++l) {
+        std::copy_n(other.keys_[l].data(), size, keys_[l].data());
+        std::copy_n(other.values_[l].data(), size, values_[l].data());
     }
 }
 
@@ -44,7 +45,7 @@ Transformer::Transformer(const Model& model, Options options, int max_batch)
     sin_.resize(cos_.size());
     for (int pos = 0; pos < c_.seq_len; ++pos) {
         for (int i = 0; i < half; ++i) {
-            const float speed = 1.0f / std::pow(10000.0f, 2.0f * i / c_.head_dim());
+            const float speed = 1.0f / std::pow(model.rope_theta, 2.0f * i / c_.head_dim());
             cos_[static_cast<size_t>(pos) * half + i] = std::cos(pos * speed);
             sin_[static_cast<size_t>(pos) * half + i] = std::sin(pos * speed);
         }
@@ -65,6 +66,7 @@ void Transformer::forward(const std::vector<Step>& batch) {
         if (s.token < 0 || s.token >= c_.vocab_size) throw std::out_of_range("token out of range");
         if (s.pos < 0 || s.pos >= c_.seq_len) throw std::out_of_range("past the model's memory span");
     }
+    for (const Step& s : batch) s.cache->reserve_tokens(s.pos + 1);
 
     // Look up each token's starting description.
     for (int i = 0; i < count; ++i) {

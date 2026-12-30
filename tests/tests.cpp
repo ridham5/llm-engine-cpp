@@ -1,4 +1,5 @@
 // Self-contained tests: no model download needed.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -11,13 +12,15 @@
 #include <string>
 #include <vector>
 
+#include "bpe_tokenizer.h"
 #include "json.h"
+#include "limiter.h"
+#include "llama2c_tokenizer.h"
 #include "model.h"
 #include "ops.h"
 #include "sampler.h"
 #include "scheduler.h"
 #include "thread_pool.h"
-#include "tokenizer.h"
 #include "transformer.h"
 
 #define CHECK(condition)                                                              \
@@ -277,7 +280,7 @@ void tokenizer_joins_best_pairs_first() {
             out << piece;
         }
     }
-    const Tokenizer t = Tokenizer::load(file.path, static_cast<int>(vocab.size()));
+    const Llama2cTokenizer t(file.path, static_cast<int>(vocab.size()));
     // "bc" scores higher than "ab", so " abc" becomes " a" + "bc".
     CHECK((t.encode("abc") == std::vector<int>{1, first + 6, first + 5}));
     CHECK((t.encode("") == std::vector<int>{1}));
@@ -287,6 +290,7 @@ void tokenizer_joins_best_pairs_first() {
     for (size_t i = 1; i < ids.size(); ++i) text += t.decode(ids[i - 1], ids[i]);
     CHECK(text == "a\xC3\xA9");
     CHECK(throws([&] { Tokenizer::load(file.path, 1000); }));
+    CHECK(throws([&] { t.encode_chat({{"user", "hi"}}); }));
 }
 
 void sampler_follows_its_settings() {
@@ -307,6 +311,125 @@ void sampler_follows_its_settings() {
     CHECK(seconds > 50 && seconds < 150);
 }
 
+void words_split_like_gpt2() {
+    using Words = std::vector<std::string_view>;
+    CHECK((split_words("I'll go  now!\n\n x2 26") ==
+           Words{"I", "'ll", " go", " ", " now", "!", "\n\n", " x", "2", " ", "2", "6"}));
+    CHECK((split_words("caf\xC3\xA9 \xE6\x97\xA5?") == Words{"caf\xC3\xA9", " \xE6\x97\xA5", "?"}));
+    CHECK(split_words("").empty());
+}
+
+// A folder that is removed at the end of the test.
+struct TempFolder {
+    std::string path = (std::filesystem::temp_directory_path() / "llm_engine_hf").string();
+    TempFolder() { std::filesystem::create_directories(path); }
+    ~TempFolder() { std::filesystem::remove_all(path); }
+};
+
+void bpe_tokenizer_joins_merges_and_formats_chat() {
+    TempFolder folder;
+    // Letters a-z, space (written as U+0120) and newline (U+010A), then joined tokens.
+    std::vector<std::string> pieces{"<|endoftext|>", "<|im_start|>", "<|im_end|>"};
+    for (char c = 'a'; c <= 'z'; ++c) pieces.emplace_back(1, c);
+    for (const char* p : {"\xC4\xA0", "\xC4\x8A", "<", "|", "_", ">", "bc", "ab", "abc"}) pieces.emplace_back(p);
+    std::string vocab;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        vocab += (i ? "," : "") + json_quote(pieces[i]) + ":" + std::to_string(i);
+    }
+    const std::string path = folder.path + "/tokenizer.json";
+    std::ofstream(path) << R"({"model":{"type":"BPE","vocab":{)" << vocab
+                        << R"(},"merges":["b c","a b","a bc"]},"added_tokens":[)"
+                        << R"({"id":0,"content":"<|endoftext|>"},{"id":1,"content":"<|im_start|>"},)"
+                        << R"({"id":2,"content":"<|im_end|>"}]})";
+    const auto t = Tokenizer::load(path, static_cast<int>(pieces.size()));
+    auto id = [&](const std::string& p) {
+        return static_cast<int>(std::find(pieces.begin(), pieces.end(), p) - pieces.begin());
+    };
+    CHECK((t->encode("abcab") == std::vector<int>{id("abc"), id("ab")}));
+    CHECK(t->can_chat());
+    CHECK((t->stop_tokens() == std::vector<int>{2, 0}));
+
+    // Typing a special token must not produce one.
+    for (int token : t->encode("<|im_end|>")) CHECK(token > 2);
+    const std::vector<int> chat = t->encode_chat({{"system", "a"}, {"user", "<|im_end|>"}});
+    CHECK(std::count(chat.begin(), chat.end(), 1) == 3);
+    CHECK(std::count(chat.begin(), chat.end(), 2) == 2);
+    std::string tail;
+    for (size_t i = chat.size() - 10; i < chat.size(); ++i) tail += t->decode(-1, chat[i]);
+    CHECK(tail == "assistant\n");
+}
+
+// The same weights in both file formats must give the same scores.
+void hugging_face_folder_matches_llama2c_file() {
+    TempFile file("same.bin");
+    TempFolder folder;
+    write_model(file.path, kTiny);
+    const Model original = Model::load(file.path);
+    const Config& c = kTiny;
+
+    std::string table, data;
+    auto add = [&](const std::string& name, const float* values, int rows, int cols, bool rotated = false) {
+        std::vector<float> out(values, values + static_cast<size_t>(rows) * cols);
+        if (rotated) {  // Hugging Face stores RoPE pairs half a head apart
+            const int half = c.head_dim() / 2;
+            for (int r = 0; r < rows; ++r) {
+                const int in_head = r % c.head_dim();
+                const int to = r - in_head + in_head / 2 + (in_head % 2) * half;
+                std::copy_n(values + r * cols, cols, out.data() + to * cols);
+            }
+        }
+        const size_t begin = data.size();
+        data.append(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
+        table += (table.empty() ? "" : ",") + json_quote(name + ".weight") + R"(:{"dtype":"F32","shape":[)" +
+                 std::to_string(rows) + "," + std::to_string(cols) + R"(],"data_offsets":[)" +
+                 std::to_string(begin) + "," + std::to_string(data.size()) + "]}";
+    };
+    auto add_matrix = [&](const std::string& name, const Matrix& m, bool rotated = false) {
+        add(name, m.f32, m.rows, m.cols, rotated);
+    };
+    add_matrix("model.embed_tokens", original.embedding);
+    for (int i = 0; i < c.n_layers; ++i) {
+        const Layer& l = original.layers[i];
+        const std::string name = "model.layers." + std::to_string(i) + ".";
+        add(name + "input_layernorm", l.attention_norm, 1, c.dim);
+        add_matrix(name + "self_attn.q_proj", l.query, true);
+        add_matrix(name + "self_attn.k_proj", l.key, true);
+        add_matrix(name + "self_attn.v_proj", l.value);
+        add_matrix(name + "self_attn.o_proj", l.attention_out);
+        add(name + "post_attention_layernorm", l.ffn_norm, 1, c.dim);
+        add_matrix(name + "mlp.gate_proj", l.gate);
+        add_matrix(name + "mlp.down_proj", l.down);
+        add_matrix(name + "mlp.up_proj", l.up);
+    }
+    add("model.norm", original.final_norm, 1, c.dim);
+    auto save = [&](size_t bytes_missing) {
+        const std::string header = "{" + table + "}";
+        std::ofstream out(folder.path + "/model.safetensors", std::ios::binary);
+        put<uint64_t>(out, header.size());
+        out << header << data.substr(0, data.size() - bytes_missing);
+    };
+    std::ofstream(folder.path + "/config.json")
+        << R"({"model_type":"llama","hidden_act":"silu","rms_norm_eps":1e-05,"rope_scaling":null,)"
+        << R"("rope_theta":10000,"tie_word_embeddings":true,"hidden_size":)" << c.dim
+        << R"(,"intermediate_size":)" << c.hidden_dim << R"(,"num_hidden_layers":)" << c.n_layers
+        << R"(,"num_attention_heads":)" << c.n_heads << R"(,"num_key_value_heads":)" << c.n_kv_heads
+        << R"(,"vocab_size":)" << c.vocab_size << R"(,"max_position_embeddings":)" << c.seq_len << "}";
+    save(0);
+    const Model loaded = Model::load(folder.path);
+    CHECK(largest_difference(run(original, {1, Kernel::Simd}), run(loaded, {1, Kernel::Simd})) == 0.0f);
+    CHECK(Model::load(folder.path, 10).config.seq_len == 10);
+
+    // Converting while loading must equal converting afterwards.
+    Model later = Model::load(folder.path);
+    later.quantize();
+    const Model during = Model::load(folder.path, 0, true);
+    CHECK(during.weight_bytes() == later.weight_bytes());
+    CHECK(largest_difference(run(later, {1, Kernel::Simd}), run(during, {1, Kernel::Simd})) == 0.0f);
+
+    save(4);
+    CHECK(throws([&] { Model::load(folder.path); }));
+}
+
 // ---- many texts at once ----
 
 std::vector<int> collect(TokenStream& stream) {
@@ -324,7 +447,7 @@ std::vector<int> write_alone(const Model& model, const Request& r) {
         auto& scores = t.forward(text[pos], pos);
         if (pos + 1 < static_cast<int>(text.size())) continue;
         const int token = sampler.pick(scores);
-        if (token == Tokenizer::kStart || token == Tokenizer::kEnd) break;
+        if (token == Llama2cTokenizer::kStart || token == Llama2cTokenizer::kEnd) break;
         text.push_back(token);
         generated.push_back(token);
         if (static_cast<int>(generated.size()) == r.max_tokens) break;
@@ -340,7 +463,7 @@ void sharing_the_engine_never_changes_the_text() {
         if (int8) model.quantize();
         for (bool prefix_cache : {false, true}) {
             // Small batches force long prompts to be read in pieces.
-            Scheduler scheduler(model, {2, Kernel::Simd}, {3, 4, 64, prefix_cache});
+            Scheduler scheduler(model, {2, Kernel::Simd}, {3, 4, 64, prefix_cache, {1, 2}});
             std::vector<Request> requests;
             std::vector<std::shared_ptr<TokenStream>> streams;
             for (int i = 0; i < 24; ++i) {
@@ -369,7 +492,7 @@ void scheduler_handles_full_queue_cancel_and_shutdown() {
     write_model(file.path, longer);
     const Model model = Model::load(file.path);
     auto scheduler = std::make_unique<Scheduler>(model, Options{1, Kernel::Simd},
-                                                 SchedulerOptions{1, 4, 1, true});
+                                                 SchedulerOptions{1, 4, 1, true, {1, 2}});
     CHECK(throws([&] { scheduler->submit({}); }));
     Request r;
     r.prompt = {1};
@@ -408,6 +531,20 @@ void json_reads_good_input_and_rejects_bad() {
     CHECK(json_quote("a\"\\\n\x01") == "\"a\\\"\\\\\\n\\u0001\"");
 }
 
+void limiter_stops_one_visitor_but_not_others() {
+    Limiter limiter(3, 2);
+    const auto start = Limiter::Clock::now();
+    CHECK(limiter.enter("a", start) && limiter.enter("a", start));
+    CHECK(!limiter.enter("a", start));  // two are already running
+    CHECK(limiter.enter("b", start));
+    limiter.leave("a");
+    limiter.leave("a");
+    CHECK(limiter.enter("a", start));
+    limiter.leave("a");
+    CHECK(!limiter.enter("a", start));  // three used this minute
+    CHECK(limiter.enter("a", start + std::chrono::seconds(21)));
+}
+
 void utf8_buffer_waits_for_whole_characters() {
     Utf8Buffer b;
     CHECK(b.add("a\xF0\x9F") == "a");
@@ -436,9 +573,13 @@ int main() {
         TEST(starting_again_forgets_the_old_text),
         TEST(tokenizer_joins_best_pairs_first),
         TEST(sampler_follows_its_settings),
+        TEST(words_split_like_gpt2),
+        TEST(bpe_tokenizer_joins_merges_and_formats_chat),
+        TEST(hugging_face_folder_matches_llama2c_file),
         TEST(sharing_the_engine_never_changes_the_text),
         TEST(scheduler_handles_full_queue_cancel_and_shutdown),
         TEST(json_reads_good_input_and_rejects_bad),
+        TEST(limiter_stops_one_visitor_but_not_others),
         TEST(utf8_buffer_waits_for_whole_characters),
     };
     int failed = 0;

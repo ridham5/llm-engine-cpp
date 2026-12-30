@@ -37,6 +37,7 @@ const char* reason(int status) {
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
         case 413: return "Content Too Large";
+        case 429: return "Too Many Requests";
         case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
@@ -182,11 +183,15 @@ void HttpServer::accept_loop() {
     while (!stopping_.load()) {
         pollfd waiting{listener_, POLLIN, 0};
         if (poll(&waiting, 1, 100) <= 0) continue;
-        const int client = accept(listener_, nullptr, nullptr);
+        sockaddr_in from{};
+        socklen_t from_size = sizeof(from);
+        const int client = accept(listener_, reinterpret_cast<sockaddr*>(&from), &from_size);
         if (client < 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
+        char address[INET_ADDRSTRLEN] = "";
+        inet_ntop(AF_INET, &from.sin_addr, address, sizeof(address));
         const int on = 1;
         const timeval timeout{kTimeoutSeconds, 0};
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
@@ -200,8 +205,8 @@ void HttpServer::accept_loop() {
             ++open_;
         }
         try {
-            std::thread([this, client] {
-                serve(client);
+            std::thread([this, client, name = std::string(address)] {
+                serve(client, name);
                 shutdown(client, SHUT_WR);
                 close(client);
                 // Notify while locked: after this, stop() may destroy the server.
@@ -217,10 +222,12 @@ void HttpServer::accept_loop() {
     }
 }
 
-void HttpServer::serve(int socket) {
+void HttpServer::serve(int socket, const std::string& client) {
     HttpResponse response(socket);
     try {
-        handler_(read_request(socket), response);
+        HttpRequest request = read_request(socket);
+        request.client = client;
+        handler_(request, response);
     } catch (const HttpError& e) {
         if (!response.started()) response.send(e.status, "text/plain", std::string(e.what()) + "\n");
     } catch (const std::exception& e) {

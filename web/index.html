@@ -100,7 +100,7 @@ async function refresh() {
     const now = {time: performance.now(), ...await (await fetch('stats')).json()};
     if (last) {
       const speed = (now.generated_tokens - last.generated_tokens) / (now.time - last.time) * 1000;
-      $('speed').textContent = Math.round(speed).toLocaleString('en');
+      if (speed > 0) $('speed').textContent = Math.round(speed).toLocaleString('en');
     }
     $('active').textContent = now.active;
     $('waiting').textContent = now.waiting;

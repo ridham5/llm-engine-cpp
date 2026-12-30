@@ -11,6 +11,7 @@
 
 struct HttpRequest {
     std::string method, path, body;
+    std::string client;  // the address the connection came from
     std::map<std::string, std::string> headers;  // names in lower case
 };
 
@@ -47,7 +48,7 @@ public:
 
 private:
     void accept_loop();
-    void serve(int socket);
+    void serve(int socket, const std::string& client);
 
     Handler handler_;
     int listener_ = -1;

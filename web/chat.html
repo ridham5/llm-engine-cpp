@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat with a C++ engine</title>
+<style>
+:root { color-scheme: light dark; --bg:#fbfaf7; --card:#fff; --ink:#1c2430; --soft:#5b6675; --line:#dcdfe4; --go:#0b6e5f; --on-go:#fff; --me:#e3efec; }
+@media (prefers-color-scheme: dark) { :root { --bg:#12161c; --card:#1a2028; --ink:#e8ebef; --soft:#9aa5b3; --line:#2e3743; --go:#4cc2ab; --on-go:#08221d; --me:#1d3733; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 system-ui, sans-serif; }
+main { max-width:760px; min-height:100dvh; margin:0 auto; padding:24px 20px 0; display:flex; flex-direction:column; }
+header { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; justify-content:space-between; }
+h1 { font-size:22px; margin:0; }
+header p { margin:0; color:var(--soft); font-size:14px; flex-basis:100%; }
+button { font:inherit; font-weight:600; border-radius:6px; padding:11px 20px; cursor:pointer; border:1px solid var(--go); background:var(--go); color:var(--on-go); }
+button.plain { background:none; color:var(--ink); border-color:var(--line); padding:7px 14px; font-weight:400; font-size:14px; }
+:focus-visible { outline:3px solid var(--go); outline-offset:2px; }
+#chat { flex:1; padding:24px 0; display:flex; flex-direction:column; gap:16px; }
+.me, .it { white-space:pre-wrap; overflow-wrap:anywhere; }
+.me { align-self:flex-end; max-width:85%; background:var(--me); padding:10px 14px; border-radius:6px; }
+.note { font-size:14px; color:var(--soft); margin-top:6px; }
+#ideas { display:flex; flex-wrap:wrap; gap:8px; margin:auto 0 0; }
+footer { position:sticky; bottom:0; background:var(--bg); padding:12px 0 16px; border-top:1px solid var(--line); }
+form { display:flex; gap:10px; }
+textarea { flex:1; min-width:0; resize:none; padding:11px 12px; font:inherit; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:6px; }
+#live { margin:8px 0 0; font-size:14px; color:var(--soft); font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Chat with a C++ engine</h1>
+  <button class="plain" id="new">New chat</button>
+  <p id="info"></p>
+</header>
+<div id="chat" aria-live="off">
+  <div id="ideas"></div>
+</div>
+<footer>
+  <form id="form">
+    <textarea id="text" rows="1" maxlength="2000" aria-label="Your message" placeholder="Ask something"></textarea>
+    <button id="go">Send</button>
+  </form>
+  <p id="live"></p>
+</footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const IDEAS = ['Explain gravity to a 10-year-old', 'Write a short poem about winter in Toronto', 'Give me 3 tips for a job interview'];
+let messages = [], running = null;
+
+function add(className, text = '') {
+  const box = document.createElement('div');
+  box.className = className;
+  box.textContent = text;
+  $('chat').append(box);
+  return box;
+}
+
+function showIdeas() {
+  const ideas = document.createElement('div');
+  ideas.id = 'ideas';
+  for (const idea of IDEAS) {
+    const button = document.createElement('button');
+    button.className = 'plain';
+    button.textContent = idea;
+    button.onclick = () => send(idea);
+    ideas.append(button);
+  }
+  $('chat').replaceChildren(ideas);
+}
+
+// Shows **this** as bold, and everything else exactly as written.
+function paint(box, text) {
+  box.replaceChildren(...text.split(/\*\*([^*\n]+)\*\*/).map((part, i) => {
+    if (i % 2 === 0) return part;
+    const bold = document.createElement('b');
+    bold.textContent = part;
+    return bold;
+  }));
+}
+
+async function send(question) {
+  if (running || !question.trim()) return;
+  $('ideas')?.remove();
+  const control = running = new AbortController();
+  $('go').textContent = 'Stop';
+  messages.push({role: 'user', content: question});
+  add('me', question);
+  const box = add('it');
+  const reply = document.createElement('div');
+  let answer = '';
+  const note = document.createElement('div');
+  note.className = 'note';
+  box.append(reply, note);
+  const start = performance.now();
+  let first = 0, pieces = 0, finish = '', problem = '';
+  note.textContent = 'Reading your message';
+  try {
+    const response = await fetch('v1/chat/completions', {
+      method: 'POST', signal: control.signal, headers: {'Content-Type': 'application/json'},
+      // The model can only look at so much, so older messages drop off.
+      body: JSON.stringify({messages: messages.slice(-9), stream: true})
+    });
+    if (!response.ok) throw new Error((await response.json()).error.message);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '';
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      const events = (pending + value).split('\n\n');
+      pending = events.pop();
+      const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 80;
+      for (const event of events) {
+        const data = event.slice(6);
+        if (data === '[DONE]') continue;
+        const choice = JSON.parse(data).choices[0];
+        if (choice.delta.content) {
+          if (!first) { first = performance.now(); note.textContent = ''; }
+          pieces++;
+          answer += choice.delta.content;
+          paint(reply, answer);
+        }
+        finish = choice.finish_reason || finish;
+      }
+      if (atBottom) scrollTo(0, document.body.scrollHeight);
+    }
+    if (!finish) problem = 'The connection was lost.';
+    if (finish === 'length') problem = 'Stopped at the length limit.';
+  } catch (error) {
+    problem = error.name === 'AbortError' ? 'Stopped.' : 'Could not answer: ' + error.message + '.';
+  }
+  if (control !== running) return;  // a new chat was started
+  const seconds = (performance.now() - first) / 1000;
+  const speed = pieces > 1 && seconds > 0
+    ? `First word after ${Math.round(first - start)} ms, then ${Math.round((pieces - 1) / seconds)} tokens per second.` : '';
+  note.textContent = [problem, speed].filter(Boolean).join(' ');
+  if (answer) messages.push({role: 'assistant', content: answer});
+  else messages.pop();
+  running = null;
+  $('go').textContent = 'Send';
+}
+
+$('form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (running) return running.abort();
+  send($('text').value);
+  $('text').value = '';
+});
+$('text').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!running) $('form').requestSubmit();
+  }
+});
+$('new').addEventListener('click', () => {
+  const old = running;
+  running = null;
+  old?.abort();
+  messages = [];
+  $('go').textContent = 'Send';
+  showIdeas();
+  $('text').focus();
+});
+
+async function refresh() {
+  try {
+    const s = await (await fetch('stats')).json();
+    const people = s.active === 1 ? '1 reply' : `${s.active} replies`;
+    $('live').textContent = `Server: writing ${people} now, ${s.waiting} waiting, ` +
+      `${s.generated_tokens.toLocaleString('en')} tokens so far.`;
+  } catch { $('live').textContent = 'The server is not answering.'; }
+  setTimeout(refresh, 1000);
+}
+fetch('info').then(r => r.json()).then(i => {
+  $('info').textContent = `${i.model}, ${i.weight_mb} MB of ${i.weights} weights, on ${i.threads} CPU threads. Small models get facts wrong, so check anything important.`;
+}).catch(() => {});
+showIdeas();
+refresh();
+</script>
+</body>
+</html>

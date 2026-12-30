@@ -32,10 +32,10 @@ struct Setup {
     }
 };
 
-// Fills the model's whole memory span, always taking the top choice.
+// Writes one text, always taking the top choice.
 double tokens_per_second(Transformer& t, int tokens) {
     const auto start = std::chrono::steady_clock::now();
-    int token = Tokenizer::kStart;
+    int token = 1;
     for (int pos = 0; pos < tokens; ++pos) token = Sampler::best(t.forward(token, pos));
     const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
     return tokens / seconds.count();
@@ -48,7 +48,7 @@ void measure(std::vector<Setup>& setups) {
         for (Setup& s : setups) {
             Transformer t(*s.model, s.options);
             tokens_per_second(t, 16);  // warm up
-            s.speeds.push_back(tokens_per_second(t, s.model->config.seq_len));
+            s.speeds.push_back(tokens_per_second(t, std::min(256, s.model->config.seq_len)));
         }
     }
 }
@@ -78,8 +78,8 @@ Quality read_stories(const Model& model, const Tokenizer& tokenizer,
 
 void run(const std::string& model_path, const std::string& tokenizer_path,
          const std::string& stories_path) {
-    const Model f32 = Model::load(model_path);
-    Model i8 = Model::load(model_path);
+    const Model f32 = Model::load(model_path, 2048);
+    Model i8 = Model::load(model_path, 2048);
     i8.quantize();
     const int threads = default_thread_count();
     const std::string t = std::to_string(threads);
@@ -111,15 +111,15 @@ void run(const std::string& model_path, const std::string& tokenizer_path,
                     scaling[i + 1].median());
     }
 
-    const Tokenizer tokenizer = Tokenizer::load(tokenizer_path, f32.config.vocab_size);
+    const auto tokenizer = Tokenizer::load(tokenizer_path, f32.config.vocab_size);
     std::ifstream file(stories_path);
     if (!file) throw std::runtime_error("Could not open " + stories_path);
     std::vector<std::string> stories;
     for (std::string line; std::getline(file, line);) {
         if (!line.empty()) stories.push_back(line);
     }
-    const Quality a = read_stories(f32, tokenizer, stories, threads);
-    const Quality b = read_stories(i8, tokenizer, stories, threads);
+    const Quality a = read_stories(f32, *tokenizer, stories, threads);
+    const Quality b = read_stories(i8, *tokenizer, stories, threads);
     size_t same = 0;
     for (size_t i = 0; i < a.choices.size(); ++i) same += a.choices[i] == b.choices[i];
     std::printf("\n### int8 quality (%zu tokens)\n\n| | float32 | int8 |\n|---|---:|---:|\n",

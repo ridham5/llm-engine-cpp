@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml)
 
-A language model inference engine and server in C++20 with no dependencies. It loads a Llama-style model, runs the transformer math itself, and writes text for many people at once.
+A language model inference engine and server in C++20 with no dependencies. It loads a Llama-style model straight from its Hugging Face files, runs the transformer math itself, and answers many people at once.
 
 - **Engine:** KV cache, thread pool, NEON SIMD for ARM chips, int8 weights. Each speedup can be switched off, so its effect can be measured.
 - **Server:** continuous batching, prefix caching, streaming HTTP API, live metrics.
@@ -23,16 +23,28 @@ Run `./build/engine` with no arguments to see every option.
 ### Server
 
 ```bash
-make serve    # then open http://localhost:8080
+./scripts/download_models.sh chat   # SmolLM2 135M and 360M (about 1 GB)
+make chat                           # then open http://localhost:8080
+make serve                          # or: write up to 16 stories side by side
 ```
 
-The page writes up to 16 stories side by side. The API follows OpenAI's completions format (`prompt`, `max_tokens`, `temperature`, `top_p`, `n`, `seed` and `stream`):
+The API follows OpenAI's format for `/v1/chat/completions` and `/v1/completions` (`max_tokens`, `temperature`, `top_p`, `n`, `seed` and `stream`):
 
 ```bash
-curl localhost:8080/v1/completions -d '{"prompt": "Once upon a time", "max_tokens": 50}'
+curl localhost:8080/v1/chat/completions \
+  -d '{"messages": [{"role": "user", "content": "What is the capital of France?"}]}'
 ```
 
 `/metrics` serves Prometheus metrics and `/health` is for uptime checks. By default only this computer can connect.
+
+### Public demo
+
+On a small ARM server with Docker, 2 GB of memory and a domain name pointing at it:
+
+```bash
+./scripts/download_models.sh chat
+DOMAIN=your.domain docker compose up -d --build
+```
 
 ## Benchmarks
 
@@ -45,16 +57,17 @@ curl localhost:8080/v1/completions -d '{"prompt": "Once upon a time", "max_token
 ## How it works
 
 ```
-text -> tokenizer -> [ attention -> feed-forward ] x 6 layers -> scores -> sampler -> next token
+text -> tokenizer -> [ attention -> feed-forward ] x layers -> scores -> sampler -> next token
                             ^ KV cache                                                    |
           ^-------------------------------------------------------------------------------+
 ```
 
 | File | What it does |
 |---|---|
-| `src/model.cpp` | Reads and checks the model file, converts weights to int8 |
-| `src/tokenizer.cpp` | Turns text into tokens and back (byte-pair encoding) |
-| `src/transformer.cpp` | Attention with RoPE and the KV cache, and the feed-forward layer |
+| `src/model.cpp` | Reads and checks model files (safetensors and llama2.c), converts weights to int8 |
+| `src/bpe_tokenizer.cpp` | Turns text into tokens and back, and lays out a chat |
+| `src/llama2c_tokenizer.cpp` | The same for the story model |
+| `src/transformer.cpp` | Grouped attention with RoPE and the KV cache, and the feed-forward layer |
 | `src/ops.cpp` | Matrix multiply, softmax and RMSNorm, in plain and NEON versions |
 | `src/thread_pool.cpp` | Shares the rows of each matrix between threads |
 | `src/sampler.h` | Picks the next token (temperature and top-p) |
@@ -85,11 +98,13 @@ CI runs both on x86 Linux, ARM Linux and macOS, plus the unit tests under Addres
 ## Limits
 
 - It runs on the CPU only.
-- The server has no accounts, rate limits or HTTPS. Put a proxy in front of it before opening it to the internet.
+- The server has no accounts or HTTPS of its own. `compose.yaml` puts Caddy in front for HTTPS, and `--public` limits each visitor.
 - SIMD is ARM only. Other chips use the plain loops.
-- It reads the llama2.c file format, not GGUF.
+- It reads Llama models in safetensors (float32 or bfloat16, one file) and llama2.c format, not GGUF.
+- The chat models are small, so they often get facts wrong.
 
 ## Credits
 
-- Model, file format and reference output: [llama2.c](https://github.com/karpathy/llama2.c) by Andrej Karpathy (MIT).
+- Chat models: [SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) by Hugging Face (Apache 2.0).
+- Story model, its file format and reference output: [llama2.c](https://github.com/karpathy/llama2.c) by Andrej Karpathy (MIT).
 - Built with AI assistance (Claude).

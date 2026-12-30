@@ -6,7 +6,7 @@
 #include <variant>
 #include <vector>
 
-// A small, strict JSON reader for request bodies.
+// A small, strict JSON reader.
 class Json {
 public:
     using Array = std::vector<Json>;
@@ -26,6 +26,8 @@ public:
     const std::string& string(const std::string& what) const;
     double number(const std::string& what) const;
     bool boolean(const std::string& what) const;
+    const Array& array(const std::string& what) const;
+    const Object& object(const std::string& what) const;
 
     bool is_object() const { return std::holds_alternative<Object>(value_); }
 

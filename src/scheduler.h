@@ -16,7 +16,7 @@
 #include "transformer.h"
 
 struct Request {
-    std::vector<int> prompt;  // starts with the start token
+    std::vector<int> prompt;
     int max_tokens = 256;
     float temperature = 0.8f;
     float top_p = 0.9f;
@@ -51,6 +51,7 @@ struct SchedulerOptions {
     int max_batch = 32;        // tokens read per step, across all slots
     int max_waiting = 64;      // requests allowed to queue
     bool prefix_cache = true;  // reuse work when prompts start the same way
+    std::vector<int> stop_tokens{1, 2};  // any of these ends the text
 };
 
 struct Stats {

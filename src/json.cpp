@@ -204,6 +204,16 @@ bool Json::boolean(const std::string& what) const {
     wrong_type(what, "true or false");
 }
 
+const Json::Array& Json::array(const std::string& what) const {
+    if (const auto* a = std::get_if<Array>(&value_)) return *a;
+    wrong_type(what, "a list");
+}
+
+const Json::Object& Json::object(const std::string& what) const {
+    if (const auto* o = std::get_if<Object>(&value_)) return *o;
+    wrong_type(what, "an object");
+}
+
 std::string json_quote(std::string_view text) {
     std::string out = "\"";
     for (const char c : text) {

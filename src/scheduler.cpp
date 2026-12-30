@@ -2,8 +2,6 @@
 
 #include <algorithm>
 
-#include "tokenizer.h"
-
 std::optional<int> TokenStream::next() {
     std::unique_lock lock(mutex_);
     ready_.wait(lock, [&] { return !tokens_.empty() || finish_; });
@@ -211,7 +209,8 @@ void Scheduler::step() {
     uint64_t generated = 0;
     for (auto [slot, at] : ready) {
         const int token = slot->sampler->pick(transformer_.scores(at));
-        if (token == Tokenizer::kStart || token == Tokenizer::kEnd) {
+        const auto& stops = options_.stop_tokens;
+        if (std::find(stops.begin(), stops.end(), token) != stops.end()) {
             release(*slot, Finish::Stop);
             continue;
         }

@@ -1,0 +1,24 @@
+# The public demo: the engine, with Caddy in front for HTTPS.
+# Start it with: DOMAIN=your.domain docker compose up -d --build
+services:
+  engine:
+    build: .
+    command: ["models/SmolLM2-360M-Instruct", "--host", "0.0.0.0", "--slots", "4",
+              "--context", "1024", "--public", "--behind-proxy"]
+    volumes: ["./models:/app/models:ro"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1400m
+
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN to your address} --to engine:8080
+    ports: ["80:80", "443:443"]
+    volumes: ["caddy:/data"]
+    restart: unless-stopped
+    depends_on: [engine]
+
+volumes:
+  caddy:

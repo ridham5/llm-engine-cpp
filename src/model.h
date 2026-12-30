@@ -40,8 +40,13 @@ struct Layer {
 
 class Model {
 public:
-    // Throws std::runtime_error if the file is missing, truncated or invalid.
-    static Model load(const std::string& path);
+    // Loads a llama2.c file, or a Hugging Face folder holding a Llama model
+    // (config.json and model.safetensors). `max_context` caps how many tokens a
+    // text can have, 0 means the model's own limit. With `int8`, a Hugging Face
+    // model is converted one matrix at a time, so the full-size weights never
+    // have to fit in memory. Throws std::exception if anything is missing,
+    // truncated or not supported.
+    static Model load(const std::string& path, int max_context = 0, bool int8 = false);
 
     // Converts every matrix to int8 and frees the float32 copy.
     void quantize();
@@ -49,6 +54,7 @@ public:
     size_t weight_bytes() const;
 
     Config config{};
+    float rope_theta = 10000.0f;  // how fast positions rotate, see Transformer::rotate
     Matrix embedding;
     Matrix output;  // same numbers as `embedding` when the weights are shared
     std::vector<Layer> layers;
@@ -61,6 +67,12 @@ public:
     Model& operator=(const Model&) = delete;
 
 private:
+    static Model load_llama2c(const std::string& path);
+    static Model load_hugging_face(const std::string& folder, bool int8);
+    void map_weights(bool shared_output, size_t unused);
+    void allocate_int8(bool shared_output);
+    std::vector<Matrix*> matrices(bool shared_output);
+
     std::vector<float> f32_;  // all weights, or just the norms once quantized
     std::vector<int8_t> i8_;
     std::vector<float> scales_;

@@ -11,9 +11,11 @@ override CXXFLAGS += -march=armv8.2-a+dotprod
 endif
 
 BUILD := build
-LIB   := $(addprefix $(BUILD)/,model.o ops.o thread_pool.o tokenizer.o transformer.o scheduler.o json.o http.o)
+LIB   := $(addprefix $(BUILD)/,model.o ops.o thread_pool.o transformer.o scheduler.o \
+         tokenizer.o llama2c_tokenizer.o bpe_tokenizer.o json.o http.o)
+CHAT  := models/SmolLM2-360M-Instruct
 
-.PHONY: all test bench serve models clean
+.PHONY: all test bench serve chat models clean
 all: $(BUILD)/engine $(BUILD)/server $(BUILD)/bench $(BUILD)/tests
 
 $(BUILD)/engine: $(BUILD)/main.o $(LIB)
@@ -38,6 +40,8 @@ test: $(BUILD)/tests
 	$(BUILD)/tests
 serve: $(BUILD)/server
 	$(BUILD)/server models/stories15M.bin
+chat: $(BUILD)/server
+	$(BUILD)/server $(CHAT)
 bench: $(BUILD)/bench
 	./scripts/benchmark.sh
 clean:

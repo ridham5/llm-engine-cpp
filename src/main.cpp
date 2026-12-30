@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -13,21 +14,22 @@
 namespace {
 
 constexpr const char* kUsage =
-    "Usage: engine <model file> [options]\n"
-    "  -p <text>    text to continue\n"
+    "Usage: engine <model> [options]\n"
+    "  <model>      a llama2.c file or a Hugging Face folder\n"
+    "  -p <text>    text to continue, or a question for a chat model\n"
     "  -n <count>   most tokens to produce (default: as many as fit)\n"
     "  -t <number>  temperature, 0 = always the top choice (default 0.8)\n"
     "  --top-p <n>  limit choices to this share of probability (default 0.9)\n"
     "  -s <seed>    repeatable output\n"
     "  -j <count>   threads (default: number of fast cores)\n"
-    "  -z <file>    tokenizer (default models/tokenizer.bin)\n"
+    "  -z <file>    tokenizer (default: next to the model)\n"
     "  --int8       use 8-bit weights\n"
     "  --no-simd    use the plain loops\n";
 
 struct Args {
     std::string model;
     std::string prompt;
-    std::string tokenizer = "models/tokenizer.bin";
+    std::string tokenizer;
     int steps = 0;
     float temperature = 0.8f;
     float top_p = 0.9f;
@@ -61,13 +63,18 @@ Args parse(int argc, char** argv) {
 }
 
 void generate(const Args& args) {
-    Model model = Model::load(args.model);
-    if (args.int8) model.quantize();
-    const Tokenizer tokenizer = Tokenizer::load(args.tokenizer, model.config.vocab_size);
+    const Model model = Model::load(args.model, 0, args.int8);
+    const auto tokenizer =
+        Tokenizer::load(args.tokenizer.empty() ? tokenizer_for(args.model) : args.tokenizer,
+                        model.config.vocab_size);
     Transformer transformer(model, {args.threads, args.simd ? Kernel::Simd : Kernel::Scalar});
     Sampler sampler(args.temperature, args.top_p, args.seed);
 
-    const std::vector<int> prompt = tokenizer.encode(args.prompt);
+    const bool chat = tokenizer->can_chat();
+    const std::vector<int> prompt = chat ? tokenizer->encode_chat({{"user", args.prompt}})
+                                         : tokenizer->encode(args.prompt);
+    const std::vector<int> stops = tokenizer->stop_tokens();
+    const int size = static_cast<int>(prompt.size());
     const int limit = args.steps > 0 ? std::min(args.steps, model.config.seq_len)
                                      : model.config.seq_len;
 
@@ -77,9 +84,9 @@ void generate(const Args& args) {
     int pos = 0;
     while (pos < limit) {
         std::vector<float>& scores = transformer.forward(token, pos++);
-        const int next = pos < static_cast<int>(prompt.size()) ? prompt[pos] : sampler.pick(scores);
-        if (next == Tokenizer::kStart || next == Tokenizer::kEnd) break;
-        std::cout << tokenizer.decode(token, next) << std::flush;
+        const int next = pos < size ? prompt[pos] : sampler.pick(scores);
+        if (pos >= size && std::find(stops.begin(), stops.end(), next) != stops.end()) break;
+        if (pos >= size || !chat) std::cout << tokenizer->decode(token, next) << std::flush;
         token = next;
     }
     const std::chrono::duration<double> seconds = Clock::now() - start;

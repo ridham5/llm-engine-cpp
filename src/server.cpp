@@ -1,6 +1,6 @@
 // Serves the model over HTTP to many people at once.
 #include <csignal>
-#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -12,6 +12,7 @@
 
 #include "http.h"
 #include "json.h"
+#include "limiter.h"
 #include "model.h"
 #include "scheduler.h"
 #include "tokenizer.h"
@@ -21,20 +22,28 @@ namespace {
 constexpr int kMaxTexts = 16;  // per request
 
 constexpr const char* kUsage =
-    "Usage: server <model file> [options]\n"
+    "Usage: server <model> [options]\n"
+    "  <model>            a llama2.c file or a Hugging Face folder\n"
     "  --port <n>         default 8080\n"
     "  --host <address>   default 127.0.0.1 (this computer only)\n"
     "  --slots <n>        texts written at the same time (default 8)\n"
     "  -j <count>         threads (default: number of fast cores)\n"
-    "  -z <file>          tokenizer (default models/tokenizer.bin)\n"
+    "  --context <n>      most tokens in one text (default 2048)\n"
+    "  -z <file>          tokenizer (default: next to the model)\n"
     "  --float32          full-size weights instead of int8\n"
-    "  --no-prefix-cache  read every prompt from the beginning\n";
+    "  --no-prefix-cache  read every prompt from the beginning\n"
+    "  --public           limit each visitor: 20 requests a minute, 2 at once\n"
+    "  --behind-proxy     take visitors' addresses from X-Forwarded-For. Only use\n"
+    "                     this when a proxy is the only way in\n";
 
 struct Args {
-    std::string model, host = "127.0.0.1", tokenizer = "models/tokenizer.bin";
+    std::string model, host = "127.0.0.1", tokenizer;
     int port = 8080;
+    int context = 2048;
     int threads = default_thread_count();
     bool int8 = true;
+    bool limited = false;
+    bool behind_proxy = false;
     SchedulerOptions scheduler;
 };
 
@@ -46,16 +55,20 @@ Args parse(int argc, char** argv) {
         const std::string flag = argv[i];
         if (flag == "--float32") { args.int8 = false; continue; }
         if (flag == "--no-prefix-cache") { args.scheduler.prefix_cache = false; continue; }
+        if (flag == "--public") { args.limited = true; continue; }
+        if (flag == "--behind-proxy") { args.behind_proxy = true; continue; }
         if (i + 1 >= argc) throw std::invalid_argument("unknown or incomplete option " + flag);
         const std::string value = argv[++i];
         if (flag == "--port") args.port = std::stoi(value);
         else if (flag == "--host") args.host = value;
         else if (flag == "--slots") args.scheduler.slots = std::stoi(value);
         else if (flag == "-j") args.threads = std::stoi(value);
+        else if (flag == "--context") args.context = std::stoi(value);
         else if (flag == "-z") args.tokenizer = value;
         else throw std::invalid_argument("unknown option " + flag);
     }
     if (args.port < 0 || args.port > 65535) throw std::invalid_argument("bad port");
+    if (args.context < 1) throw std::invalid_argument("--context must be at least 1");
     if (args.threads < 1) throw std::invalid_argument("-j must be at least 1");
     if (args.scheduler.slots < 1 || args.scheduler.slots > 256) {
         throw std::invalid_argument("--slots must be between 1 and 256");
@@ -65,17 +78,35 @@ Args parse(int argc, char** argv) {
 
 class App {
 public:
-    App(const Tokenizer& tokenizer, Scheduler& scheduler, std::string page)
-        : tokenizer_(tokenizer), scheduler_(scheduler), page_(std::move(page)) {}
+    App(const Args& args, const Tokenizer& tokenizer, Scheduler& scheduler, std::string page,
+        std::string info)
+        : limited_(args.limited),
+          behind_proxy_(args.behind_proxy),
+          tokenizer_(tokenizer),
+          scheduler_(scheduler),
+          page_(std::move(page)),
+          info_(std::move(info)) {}
 
     void handle(const HttpRequest& request, HttpResponse& response) {
-        if (request.path == "/v1/completions") {
+        const bool chat = request.path == "/v1/chat/completions";
+        if (chat || request.path == "/v1/completions") {
             if (request.method != "POST") return error(response, 405, "use POST");
-            return complete(request, response);
+            if (!limited_) return complete(request, response, chat);
+            const std::string visitor = visitor_of(request);
+            if (!limiter_.enter(visitor)) {
+                return error(response, 429, "too many messages, wait a minute and try again");
+            }
+            struct Leave {
+                Limiter& limiter;
+                const std::string& visitor;
+                ~Leave() { limiter.leave(visitor); }
+            } leave{limiter_, visitor};
+            return complete(request, response, chat);
         }
         if (request.method != "GET") return error(response, 405, "use GET");
         if (request.path == "/") return response.send(200, "text/html; charset=utf-8", page_);
         if (request.path == "/health") return response.send(200, "text/plain", "ok\n");
+        if (request.path == "/info") return response.send(200, "application/json", info_);
         if (request.path == "/stats") return response.send(200, "application/json", stats());
         if (request.path == "/metrics") {
             return response.send(200, "text/plain; version=0.0.4", metrics());
@@ -89,8 +120,44 @@ private:
                       "{\"error\":{\"message\":" + json_quote(message) + "}}");
     }
 
-    // A subset of OpenAI's completions API, so existing clients can use it.
-    void complete(const HttpRequest& http, HttpResponse& response) {
+    // The proxy adds the visitor's address at the end. Anything before that was
+    // sent by the visitor and can't be trusted.
+    std::string visitor_of(const HttpRequest& request) const {
+        const auto found = request.headers.find("x-forwarded-for");
+        if (!behind_proxy_ || found == request.headers.end()) return request.client;
+        const std::string& list = found->second;
+        const size_t start = list.find_last_of(", ");
+        return start == std::string::npos ? list : list.substr(start + 1);
+    }
+
+    static const Json& need(const Json& object, const char* name) {
+        const Json* field = object.find(name);
+        if (!field) throw std::invalid_argument(std::string(name) + " is missing");
+        return *field;
+    }
+
+    static std::string valid_utf8(const std::string& text) {
+        Utf8Buffer buffer;
+        const std::string whole = buffer.add(text);
+        return whole + buffer.flush();
+    }
+
+    std::vector<int> read_prompt(const Json& body, bool chat) const {
+        if (!chat) return tokenizer_.encode(valid_utf8(need(body, "prompt").string("prompt")));
+        std::vector<Message> messages;
+        for (const Json& m : need(body, "messages").array("messages")) {
+            const std::string& role = need(m, "role").string("role");
+            if (role != "system" && role != "user" && role != "assistant") {
+                throw std::invalid_argument("role must be system, user or assistant");
+            }
+            messages.push_back({role, valid_utf8(need(m, "content").string("content"))});
+        }
+        if (messages.empty()) throw std::invalid_argument("messages is empty");
+        return tokenizer_.encode_chat(messages);
+    }
+
+    // A subset of OpenAI's completions and chat APIs, so existing clients can use it.
+    void complete(const HttpRequest& http, HttpResponse& response, bool chat) {
         Request request;
         bool streaming = false;
         std::vector<std::shared_ptr<TokenStream>> streams;  // one per requested text
@@ -106,18 +173,14 @@ private:
                 }
                 return value;
             };
-            const Json* prompt = body.find("prompt");
-            if (!prompt) throw std::invalid_argument("prompt is missing");
-            const std::string& text = prompt->string("prompt");
-            if (text.size() > 8192) throw std::invalid_argument("prompt is too long");
-            request.prompt = tokenizer_.encode(text);
-            request.max_tokens = static_cast<int>(number("max_tokens", 256, 1, 100000));
-            request.temperature = static_cast<float>(number("temperature", 0.8, 0, 2));
+            request.prompt = read_prompt(body, chat);
+            request.max_tokens = static_cast<int>(number("max_tokens", chat ? 512 : 256, 1, limited_ ? 512 : 100000));
+            request.temperature = static_cast<float>(number("temperature", chat ? 0.2 : 0.8, 0, 2));
             request.top_p = static_cast<float>(number("top_p", 0.9, 0, 1));
             request.seed = body.find("seed")
                                ? static_cast<uint64_t>(number("seed", 0, 0, 9007199254740991.0))
                                : std::random_device{}();
-            const int texts = static_cast<int>(number("n", 1, 1, kMaxTexts));
+            const int texts = static_cast<int>(number("n", 1, 1, limited_ ? 4 : kMaxTexts));
             if (const Json* s = body.find("stream")) streaming = s->boolean("stream");
             for (int i = 0; i < texts; ++i) {
                 streams.push_back(scheduler_.submit(request));
@@ -131,13 +194,19 @@ private:
             return error(response, 503, e.what());
         }
 
-        const std::string head = "{\"id\":\"cmpl-" + std::to_string(++next_id_) +
-                                 "\",\"object\":\"text_completion\",\"choices\":[";
-        auto choice = [](size_t index, const std::string& text, const char* finish) {
-            return "{\"index\":" + std::to_string(index) + ",\"text\":" + json_quote(text) +
+        const std::string head =
+            std::string("{\"id\":\"") + (chat ? "chatcmpl-" : "cmpl-") + std::to_string(++next_id_) +
+            "\",\"object\":\"" +
+            (!chat ? "text_completion" : streaming ? "chat.completion.chunk" : "chat.completion") +
+            "\",\"choices\":[";
+        auto choice = [&](size_t index, const std::string& text, const char* finish) {
+            std::string content = "\"text\":" + json_quote(text);
+            if (chat && streaming) content = "\"delta\":{\"content\":" + json_quote(text) + "}";
+            else if (chat) content = "\"message\":{\"role\":\"assistant\",\"content\":" + json_quote(text) + "}";
+            return "{\"index\":" + std::to_string(index) + "," + content +
                    ",\"finish_reason\":" + (finish ? json_quote(finish) : std::string("null")) + "}";
         };
-        const int before = request.prompt.size() == 1 ? Tokenizer::kStart : -1;
+        const int before = request.prompt.back();
 
         if (streaming) {
             response.start_stream("text/event-stream");
@@ -230,9 +299,11 @@ private:
         return out.str();
     }
 
+    bool limited_, behind_proxy_;
+    Limiter limiter_{20, 2};
     const Tokenizer& tokenizer_;
     Scheduler& scheduler_;
-    std::string page_;
+    std::string page_, info_;
     std::atomic<uint64_t> next_id_{0};
 };
 
@@ -244,17 +315,32 @@ void serve(const Args& args) {
     sigaddset(&signals, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-    std::ifstream file("web/index.html");
+    const Model model = Model::load(args.model, args.context, args.int8);
+    const auto tokenizer =
+        Tokenizer::load(args.tokenizer.empty() ? tokenizer_for(args.model) : args.tokenizer,
+                        model.config.vocab_size);
+
+    const char* page_path = tokenizer->can_chat() ? "web/chat.html" : "web/index.html";
+    std::ifstream file(page_path);
     std::stringstream page;
     page << file.rdbuf();
-    if (page.str().empty()) throw std::runtime_error("Could not read web/index.html");
+    if (page.str().empty()) throw std::runtime_error(std::string("Could not read ") + page_path);
 
-    Model model = Model::load(args.model);
-    if (args.int8) model.quantize();
-    const Tokenizer tokenizer = Tokenizer::load(args.tokenizer, model.config.vocab_size);
+    std::string name = std::filesystem::path(args.model).lexically_normal().string();
+    while (name.ends_with('/')) name.pop_back();
+    const std::string info =
+        "{\"model\":" + json_quote(std::filesystem::path(name).stem().string()) +
+        ",\"chat\":" + (tokenizer->can_chat() ? "true" : "false") +
+        ",\"weights\":" + json_quote(args.int8 ? "int8" : "float32") +
+        ",\"weight_mb\":" + std::to_string(model.weight_bytes() / 1000000) +
+        ",\"context\":" + std::to_string(model.config.seq_len) +
+        ",\"threads\":" + std::to_string(args.threads) + "}";
+
+    SchedulerOptions options = args.scheduler;
+    options.stop_tokens = tokenizer->stop_tokens();
     auto scheduler =
-        std::make_unique<Scheduler>(model, Options{args.threads, Kernel::Simd}, args.scheduler);
-    App app(tokenizer, *scheduler, page.str());
+        std::make_unique<Scheduler>(model, Options{args.threads, Kernel::Simd}, options);
+    App app(args, *tokenizer, *scheduler, page.str(), info);
     HttpServer server(args.host, args.port,
                       [&](const HttpRequest& q, HttpResponse& r) { app.handle(q, r); });
     std::cout << "Open http://" << (args.host == "0.0.0.0" ? "localhost" : args.host) << ":"

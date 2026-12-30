@@ -30,3 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make test CXXFLAGS="-O1 -g -fno-sanitize-recover=all -fsanitize=${{ matrix.sanitizer }}" LDFLAGS="-fsanitize=${{ matrix.sanitizer }}"
+
+  docker:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t engine .
+      - run: ./scripts/download_models.sh
+      - name: Write a story inside the container
+        run: |
+          docker run -d --name engine -p 8080:8080 -v "$PWD/models:/app/models:ro" \
+            engine models/stories15M.bin --host 0.0.0.0
+          for _ in $(seq 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          curl -sf localhost:8080/v1/completions -d '{"prompt": "Once upon a time", "max_tokens": 20}'

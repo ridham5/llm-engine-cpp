@@ -13,23 +13,24 @@ struct Options {
 };
 
 // The keys and values of every token read so far in one text, for all layers.
+// It grows with the text, so short chats don't pay for the longest one allowed.
 class KvCache {
 public:
-    explicit KvCache(const Config& c);
+    explicit KvCache(const Config& c)
+        : kv_dim_(c.kv_dim()), keys_(c.n_layers), values_(c.n_layers) {}
 
-    float* key(int layer, int pos) { return keys_.data() + at(layer, pos); }
-    float* value(int layer, int pos) { return values_.data() + at(layer, pos); }
+    // Makes room for `count` tokens. Moves the data, so old pointers stop working.
+    void reserve_tokens(int count);
+
+    float* key(int layer, int pos) { return keys_[layer].data() + static_cast<size_t>(pos) * kv_dim_; }
+    float* value(int layer, int pos) { return values_[layer].data() + static_cast<size_t>(pos) * kv_dim_; }
 
     // Takes over the first `count` tokens of another text.
     void copy_from(const KvCache& other, int count);
 
 private:
-    size_t at(int layer, int pos) const {
-        return (static_cast<size_t>(layer) * seq_len_ + pos) * kv_dim_;
-    }
-
-    int layers_, seq_len_, kv_dim_;
-    std::vector<float> keys_, values_;
+    int kv_dim_;
+    std::vector<std::vector<float>> keys_, values_;  // one per layer
 };
 
 // One token to read. A batch can mix tokens from different texts, and can hold
