@@ -71,8 +71,10 @@ void generate(const Args& args) {
     Sampler sampler(args.temperature, args.top_p, args.seed);
 
     const bool chat = tokenizer->can_chat();
-    const std::vector<int> prompt = chat ? tokenizer->encode_chat({{"user", args.prompt}})
-                                         : tokenizer->encode(args.prompt);
+    std::vector<Message> messages;
+    messages.push_back({"user", args.prompt});
+    const std::vector<int> prompt =
+        chat ? tokenizer->encode_chat(messages) : tokenizer->encode(args.prompt);
     const std::vector<int> stops = tokenizer->stop_tokens();
     const int size = static_cast<int>(prompt.size());
     const int limit = args.steps > 0 ? std::min(args.steps, model.config.seq_len)
