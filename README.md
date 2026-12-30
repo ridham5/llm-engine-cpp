@@ -8,6 +8,7 @@ A language model inference engine and server in C++20 with no dependencies. It l
 
 - **Engine:** KV cache, thread pool, NEON SIMD for ARM chips, int8 weights. Each speedup can be switched off, so its effect can be measured.
 - **Server:** continuous batching, prefix caching, streaming HTTP API, live metrics.
+- **Measured on an M1:** 16.9x faster than plain loops, and with 8 users the first token arrives in 5 ms instead of 721 ms.
 
 ## Try it
 
@@ -50,11 +51,41 @@ DOMAIN=your.domain docker compose up -d --build
 
 ## Benchmarks
 
-`make bench` measures speed, thread scaling, memory and int8 quality on your machine, runs [llama2.c](https://github.com/karpathy/llama2.c) for comparison, and saves the report in `results/`.
+Measured on a MacBook with an Apple M1 (macOS 27.2.1, Apple clang 21, `-O3`) with the 15M-parameter story model.
 
-"Plain loops" is the same code with SIMD off, built with the same flags. Setups take turns, so a laptop that slows down as it warms up doesn't favour whichever ran first.
+### One text
 
-`./scripts/load_test.py` measures the running server with 1 to 16 users. Compare it with `./build/server models/stories15M.bin --slots 1`, which serves one person at a time.
+256 tokens per run, median of 5 runs.
+
+| Version | Tokens/sec | Speedup | Weights |
+|---|---:|---:|---:|
+| Plain loops, 1 thread | 115 | 1.0x | 60.8 MB |
+| + SIMD | 728 | 6.3x | 60.8 MB |
+| + 4 threads | 799 | 6.9x | 60.8 MB |
+| + int8 weights | **1,948** | **16.9x** | **17.1 MB** |
+
+- "Plain loops" is the same code with SIMD off, built with the same flags.
+- For reference, llama2.c reaches 722 tokens/sec on the same machine with 1 thread and float32 (`-O3 -ffast-math`). This engine reaches 710 to 728 in that setup.
+- int8 costs little quality: over 435 tokens the loss goes from 1.7153 to 1.7166, and the top choice is the same 98.4% of the time.
+- More threads stop helping early. int8 speed is 1,457 with 1 thread, 1,938 with 4 and 1,182 with 8.
+
+### Many users
+
+Each user sends 5 requests of up to 200 tokens, one after another. "Batched" runs up to 8 texts together, "one at a time" is the same server with `--slots 1`.
+
+| Users | Batched, tokens/sec | One at a time, tokens/sec | Batched, first token | One at a time, first token |
+|---:|---:|---:|---:|---:|
+| 1 | 1,541 | 1,677 | 1 ms | 1 ms |
+| 2 | 2,041 | 1,715 | 2 ms | 105 ms |
+| 4 | 2,108 | 1,714 | 4 ms | 303 ms |
+| 8 | **2,775** | 1,718 | **5 ms** | 721 ms |
+| 16 | 2,882 | 1,715 | 509 ms | 1,596 ms |
+
+First-token times are medians. With 16 users, half of them wait for one of the 8 slots.
+
+### Run them yourself
+
+`make bench` runs the first set, including [llama2.c](https://github.com/karpathy/llama2.c), and saves a report in `results/`. For the second, start `./build/server models/stories15M.bin --slots 8` and run `./scripts/load_test.py`.
 
 ## How it works
 
