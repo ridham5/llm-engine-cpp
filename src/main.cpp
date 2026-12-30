@@ -1,40 +1,23 @@
-#include <cstdint>
+#include <exception>
 #include <iostream>
-#include <fstream>
 
-struct Config {
-    int32_t dim;
-    int32_t hidden_dim;
-    int32_t n_layers;
-    int32_t n_heads;
-    int32_t n_kv_heads;
-    int32_t vocab_size;
-    int32_t seq_len;
-};
+#include "model.h"
 
 int main(int argc, char** argv) {
-    if (argc < 2){
-        std::cerr <<"Usage: ./engine <model file>\n";
-        return 1;
-    }
-    std::ifstream file(argv[1], std::ios::binary);
-    if (!file){
-        std::cerr <<"Could not open " << argv[1] << "\n";
+    if (argc < 2) {
+        std::cerr << "Usage: ./engine <model file>\n";
         return 1;
     }
 
-    Config config{};
-    file.read(reinterpret_cast<char*>(&config), sizeof(config));
-    if (!file) {
-        std::cerr << "Could not read the config\n";
+    try {
+        Model model = load_model(argv[1]);
+        std::cout << "dim: " << model.config.dim << "\n";
+        std::cout << "n_layers: " << model.config.n_layers << "\n";
+        std::cout << "n_heads: " << model.config.n_heads << "\n";
+        std::cout << "vocab_size: " << model.config.vocab_size << "\n";
+        std::cout << "weights: " << model.weights.size() << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }
-
-    std::cout << "dim: " << config.dim << "\n";
-    std::cout << "hidden_dim: " << config.hidden_dim << "\n";
-    std::cout << "n_layers: " << config.n_layers << "\n";
-    std::cout << "n_heads: " << config.n_heads << "\n";
-    std::cout << "n_kv_heads: " << config.n_kv_heads << "\n";
-    std::cout << "vocab_size: " << config.vocab_size << "\n";
-    std::cout << "seq_len: " << config.seq_len << "\n";
 }
