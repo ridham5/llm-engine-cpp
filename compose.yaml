@@ -4,7 +4,7 @@ services:
   engine:
     build: .
     command: ["models/SmolLM2-360M-Instruct", "--host", "0.0.0.0", "--slots", "4",
-              "--context", "1024", "--public", "--behind-proxy"]
+              "--context", "1024", "--race", "models/stories15M.bin", "--public", "--behind-proxy"]
     volumes: ["./models:/app/models:ro"]
     restart: unless-stopped
     read_only: true

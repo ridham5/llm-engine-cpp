@@ -32,12 +32,14 @@ constexpr const char* kUsage =
     "  -z <file>          tokenizer (default: next to the model)\n"
     "  --float32          full-size weights instead of int8\n"
     "  --no-prefix-cache  read every prompt from the beginning\n"
+    "  --race <model>     adds /race, a plain and a fast engine side by side. Takes a\n"
+    "                     llama2.c file\n"
     "  --public           limit each visitor: 20 requests a minute, 2 at once\n"
     "  --behind-proxy     take visitors' addresses from X-Forwarded-For. Only use\n"
     "                     this when a proxy is the only way in\n";
 
 struct Args {
-    std::string model, host = "127.0.0.1", tokenizer;
+    std::string model, host = "127.0.0.1", tokenizer, race;
     int port = 8080;
     int context = 2048;
     int threads = default_thread_count();
@@ -65,6 +67,7 @@ Args parse(int argc, char** argv) {
         else if (flag == "-j") args.threads = std::stoi(value);
         else if (flag == "--context") args.context = std::stoi(value);
         else if (flag == "-z") args.tokenizer = value;
+        else if (flag == "--race") args.race = value;
         else throw std::invalid_argument("unknown option " + flag);
     }
     if (args.port < 0 || args.port > 65535) throw std::invalid_argument("bad port");
@@ -76,15 +79,49 @@ Args parse(int argc, char** argv) {
     return args;
 }
 
+// One model with its own scheduler.
+struct Engine {
+    Engine(const std::string& model_path, const std::string& tokenizer_path, int context,
+           bool int8, Options options, SchedulerOptions scheduling)
+        : model(Model::load(model_path, context, int8)),
+          tokenizer(Tokenizer::load(
+              tokenizer_path.empty() ? tokenizer_for(model_path) : tokenizer_path,
+              model.config.vocab_size)) {
+        scheduling.stop_tokens = tokenizer->stop_tokens();
+        scheduler = std::make_unique<Scheduler>(model, options, scheduling);
+    }
+
+    const Model model;
+    const std::unique_ptr<const Tokenizer> tokenizer;
+    std::unique_ptr<Scheduler> scheduler;
+};
+
+// The two engines on the race page.
+struct Race {
+    Race(const std::string& path, int threads, SchedulerOptions scheduling)
+        : plain(path, "", 2048, false, Options{1, Kernel::Scalar}, one_at_a_time()),
+          fast(path, "", 2048, true, Options{threads, Kernel::Simd}, scheduling) {}
+
+    static SchedulerOptions one_at_a_time() {
+        SchedulerOptions options;
+        options.slots = 1;
+        options.prefix_cache = false;
+        return options;
+    }
+
+    Engine plain, fast;
+};
+
 class App {
 public:
-    App(const Args& args, const Tokenizer& tokenizer, Scheduler& scheduler, std::string page,
+    App(const Args& args, Engine& engine, Race* race, std::string page, std::string race_page,
         std::string info)
         : limited_(args.limited),
           behind_proxy_(args.behind_proxy),
-          tokenizer_(tokenizer),
-          scheduler_(scheduler),
+          engine_(engine),
+          race_(race),
           page_(std::move(page)),
+          race_page_(std::move(race_page)),
           info_(std::move(info)) {}
 
     void handle(const HttpRequest& request, HttpResponse& response) {
@@ -105,6 +142,9 @@ public:
         }
         if (request.method != "GET") return error(response, 405, "use GET");
         if (request.path == "/") return response.send(200, "text/html; charset=utf-8", page_);
+        if (request.path == "/race" && race_) {
+            return response.send(200, "text/html; charset=utf-8", race_page_);
+        }
         if (request.path == "/health") return response.send(200, "text/plain", "ok\n");
         if (request.path == "/info") return response.send(200, "application/json", info_);
         if (request.path == "/stats") return response.send(200, "application/json", stats());
@@ -142,8 +182,18 @@ private:
         return whole + buffer.flush();
     }
 
-    std::vector<int> read_prompt(const Json& body, bool chat) const {
-        if (!chat) return tokenizer_.encode(valid_utf8(need(body, "prompt").string("prompt")));
+    // The race page picks its engine by name. Everyone else gets the main one.
+    Engine& engine_for(const Json& body, bool chat) const {
+        const Json* field = body.find("engine");
+        if (!field) return engine_;
+        const std::string& name = field->string("engine");
+        if (race_ && !chat && name == "plain") return race_->plain;
+        if (race_ && !chat && name == "fast") return race_->fast;
+        throw std::invalid_argument("no such engine");
+    }
+
+    static std::vector<int> read_prompt(const Tokenizer& tokenizer, const Json& body, bool chat) {
+        if (!chat) return tokenizer.encode(valid_utf8(need(body, "prompt").string("prompt")));
         std::vector<Message> messages;
         for (const Json& m : need(body, "messages").array("messages")) {
             const std::string& role = need(m, "role").string("role");
@@ -153,12 +203,13 @@ private:
             messages.push_back({role, valid_utf8(need(m, "content").string("content"))});
         }
         if (messages.empty()) throw std::invalid_argument("messages is empty");
-        return tokenizer_.encode_chat(messages);
+        return tokenizer.encode_chat(messages);
     }
 
     // A subset of OpenAI's completions and chat APIs, so existing clients can use it.
     void complete(const HttpRequest& http, HttpResponse& response, bool chat) {
         Request request;
+        Engine* engine = &engine_;
         bool streaming = false;
         std::vector<std::shared_ptr<TokenStream>> streams;  // one per requested text
         auto cancel_all = [&] { for (auto& s : streams) s->cancel(); };
@@ -173,7 +224,8 @@ private:
                 }
                 return value;
             };
-            request.prompt = read_prompt(body, chat);
+            engine = &engine_for(body, chat);
+            request.prompt = read_prompt(*engine->tokenizer, body, chat);
             request.max_tokens = static_cast<int>(number("max_tokens", chat ? 512 : 256, 1, limited_ ? 512 : 100000));
             request.temperature = static_cast<float>(number("temperature", chat ? 0.2 : 0.8, 0, 2));
             request.top_p = static_cast<float>(number("top_p", 0.9, 0, 1));
@@ -183,7 +235,7 @@ private:
             const int texts = static_cast<int>(number("n", 1, 1, limited_ ? 4 : kMaxTexts));
             if (const Json* s = body.find("stream")) streaming = s->boolean("stream");
             for (int i = 0; i < texts; ++i) {
-                streams.push_back(scheduler_.submit(request));
+                streams.push_back(engine->scheduler->submit(request));
                 ++request.seed;  // a different text each time
             }
         } catch (const std::invalid_argument& e) {
@@ -217,7 +269,7 @@ private:
                 return response.write("data: " + event + "\n\n");
             };
             auto pass_on = [&](size_t i) {
-                const Finish reason = read_text(*streams[i], before, [&](const std::string& piece) {
+                const Finish reason = read_text(*engine->tokenizer, *streams[i], before, [&](const std::string& piece) {
                     if (!send(head + choice(i, piece, nullptr) + "]}")) cancel_all();
                 });
                 send(head + choice(i, "", name(reason)) + "]}");
@@ -235,7 +287,8 @@ private:
         for (size_t i = 0; i < streams.size(); ++i) {
             std::string text;
             const Finish reason = read_text(
-                *streams[i], before, [&](const std::string& piece) { text += piece; }, &generated);
+                *engine->tokenizer, *streams[i], before,
+                [&](const std::string& piece) { text += piece; }, &generated);
             if (i > 0) choices += ",";
             choices += choice(i, text, name(reason));
         }
@@ -256,10 +309,11 @@ private:
 
     // Calls on_piece with each bit of text until the stream ends.
     template <typename Fn>
-    Finish read_text(TokenStream& stream, int previous, Fn on_piece, size_t* count = nullptr) {
+    static Finish read_text(const Tokenizer& tokenizer, TokenStream& stream, int previous,
+                            Fn on_piece, size_t* count = nullptr) {
         Utf8Buffer utf8;
         while (const std::optional<int> token = stream.next()) {
-            const std::string piece = utf8.add(tokenizer_.decode(previous, *token));
+            const std::string piece = utf8.add(tokenizer.decode(previous, *token));
             previous = *token;
             if (count) ++*count;
             if (!piece.empty()) on_piece(piece);
@@ -269,7 +323,7 @@ private:
     }
 
     std::string stats() const {
-        const Stats s = scheduler_.stats();
+        const Stats s = engine_.scheduler->stats();
         std::ostringstream out;
         out << "{\"requests\":" << s.requests << ",\"rejected\":" << s.rejected
             << ",\"generated_tokens\":" << s.generated_tokens
@@ -282,7 +336,7 @@ private:
 
     // Prometheus format.
     std::string metrics() const {
-        const Stats s = scheduler_.stats();
+        const Stats s = engine_.scheduler->stats();
         std::ostringstream out;
         auto line = [&](const char* name, const char* type, uint64_t value) {
             out << "# TYPE llm_" << name << " " << type << "\nllm_" << name << " " << value << "\n";
@@ -301,11 +355,25 @@ private:
 
     bool limited_, behind_proxy_;
     Limiter limiter_{20, 2};
-    const Tokenizer& tokenizer_;
-    Scheduler& scheduler_;
-    std::string page_, info_;
+    Engine& engine_;
+    Race* race_;  // null when there is no race page
+    std::string page_, race_page_, info_;
     std::atomic<uint64_t> next_id_{0};
 };
+
+std::string read_file(const std::string& path) {
+    std::ifstream file(path);
+    std::stringstream text;
+    text << file.rdbuf();
+    if (text.str().empty()) throw std::runtime_error("Could not read " + path);
+    return text.str();
+}
+
+std::string model_name(const std::string& path) {
+    std::string name = std::filesystem::path(path).lexically_normal().string();
+    while (name.ends_with('/')) name.pop_back();
+    return std::filesystem::path(name).stem().string();
+}
 
 void serve(const Args& args) {
     // Wait for Ctrl+C in this thread only. Set before any other thread starts.
@@ -315,32 +383,25 @@ void serve(const Args& args) {
     sigaddset(&signals, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-    const Model model = Model::load(args.model, args.context, args.int8);
-    const auto tokenizer =
-        Tokenizer::load(args.tokenizer.empty() ? tokenizer_for(args.model) : args.tokenizer,
-                        model.config.vocab_size);
+    Engine engine(args.model, args.tokenizer, args.context, args.int8,
+                  Options{args.threads, Kernel::Simd}, args.scheduler);
+    std::unique_ptr<Race> race;
+    if (!args.race.empty()) race = std::make_unique<Race>(args.race, args.threads, args.scheduler);
 
-    const char* page_path = tokenizer->can_chat() ? "web/chat.html" : "web/index.html";
-    std::ifstream file(page_path);
-    std::stringstream page;
-    page << file.rdbuf();
-    if (page.str().empty()) throw std::runtime_error(std::string("Could not read ") + page_path);
-
-    std::string name = std::filesystem::path(args.model).lexically_normal().string();
-    while (name.ends_with('/')) name.pop_back();
+    const bool chat = engine.tokenizer->can_chat();
     const std::string info =
-        "{\"model\":" + json_quote(std::filesystem::path(name).stem().string()) +
-        ",\"chat\":" + (tokenizer->can_chat() ? "true" : "false") +
+        "{\"model\":" + json_quote(model_name(args.model)) +
+        ",\"chat\":" + (chat ? "true" : "false") +
         ",\"weights\":" + json_quote(args.int8 ? "int8" : "float32") +
-        ",\"weight_mb\":" + std::to_string(model.weight_bytes() / 1000000) +
-        ",\"context\":" + std::to_string(model.config.seq_len) +
-        ",\"threads\":" + std::to_string(args.threads) + "}";
+        ",\"weight_mb\":" + std::to_string(engine.model.weight_bytes() / 1000000) +
+        ",\"context\":" + std::to_string(engine.model.config.seq_len) +
+        ",\"threads\":" + std::to_string(args.threads) +
+        ",\"slots\":" + std::to_string(args.scheduler.slots) +
+        ",\"max_texts\":" + std::to_string(args.limited ? 4 : kMaxTexts) +
+        ",\"race\":" + (race ? json_quote(model_name(args.race)) : "null") + "}";
 
-    SchedulerOptions options = args.scheduler;
-    options.stop_tokens = tokenizer->stop_tokens();
-    auto scheduler =
-        std::make_unique<Scheduler>(model, Options{args.threads, Kernel::Simd}, options);
-    App app(args, *tokenizer, *scheduler, page.str(), info);
+    App app(args, engine, race.get(), read_file(chat ? "web/chat.html" : "web/index.html"),
+            race ? read_file("web/race.html") : "", info);
     HttpServer server(args.host, args.port,
                       [&](const HttpRequest& q, HttpResponse& r) { app.handle(q, r); });
     std::cout << "Open http://" << (args.host == "0.0.0.0" ? "localhost" : args.host) << ":"

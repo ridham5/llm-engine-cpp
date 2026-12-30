@@ -31,7 +31,7 @@ article.failed { color:var(--soft); }
 <body>
 <main>
 <h1>Many stories, one engine</h1>
-<p>A 15M-parameter language model, running on the CPU in C++. By Ridham Aggarwal. <a href="https://github.com/ridham5/llm-engine-cpp">See the code</a> or <a href="https://linkedin.com/in/ridham-aggarwal">find me on LinkedIn</a>.</p>
+<p>A 15M-parameter language model, running on the CPU in C++. By Ridham Aggarwal. <a href="https://github.com/ridham5/llm-engine-cpp">See the code</a> or <a href="https://linkedin.com/in/ridham-aggarwal">find me on LinkedIn</a>.<span id="race" hidden> <a href="race">Watch it race plain code</a>.</span></p>
 <form id="form">
   <label>Start of the story<input id="prompt" value="Once upon a time" maxlength="300" autocomplete="off"></label>
   <label class="count">Stories at once<select id="count"><option>1</option><option>4</option><option selected>8</option><option>16</option></select></label>
@@ -112,6 +112,7 @@ async function refresh() {
   setTimeout(refresh, 500);
 }
 refresh();
+fetch('info').then(r => r.json()).then(i => { $('race').hidden = !i.race; }).catch(() => {});
 </script>
 </body>
 </html>

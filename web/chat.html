@@ -36,7 +36,7 @@ textarea { flex:1; min-width:0; resize:none; padding:11px 12px; font:inherit; co
 <header>
   <h1>Chat with a C++ engine</h1>
   <button class="plain" id="new">New chat</button>
-  <p>By Ridham Aggarwal. <a href="https://github.com/ridham5/llm-engine-cpp">See the code</a> or <a href="https://linkedin.com/in/ridham-aggarwal">find me on LinkedIn</a>.</p>
+  <p>By Ridham Aggarwal. <a href="https://github.com/ridham5/llm-engine-cpp">See the code</a> or <a href="https://linkedin.com/in/ridham-aggarwal">find me on LinkedIn</a>.<span id="race" hidden> <a href="race">Watch it race plain code</a>.</span></p>
   <p id="info"></p>
 </header>
 <div id="chat" aria-live="off">
@@ -180,6 +180,7 @@ async function refresh() {
 }
 fetch('info').then(r => r.json()).then(i => {
   $('info').textContent = `${i.model}, ${i.weight_mb} MB of ${i.weights} weights, on ${i.threads} CPU threads. Small models get facts wrong, so check anything important.`;
+  $('race').hidden = !i.race;
 }).catch(() => {});
 showIdeas();
 refresh();

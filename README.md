@@ -29,6 +29,9 @@ Run `./build/engine` with no arguments to see every option.
 ./scripts/download_models.sh chat   # SmolLM2 135M and 360M (about 1 GB)
 make chat                           # then open http://localhost:8080
 make serve                          # or: write up to 16 stories side by side
+
+# the plain and the fast engine side by side, at http://localhost:8080/race
+./build/server models/stories15M.bin --race models/stories15M.bin
 ```
 
 The API follows OpenAI's format for `/v1/chat/completions` and `/v1/completions` (`max_tokens`, `temperature`, `top_p`, `n`, `seed` and `stream`):
