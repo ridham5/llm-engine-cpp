@@ -1,21 +1,105 @@
+#include <chrono>
+#include <cstdio>
 #include <exception>
 #include <iostream>
+#include <random>
+#include <string>
 
 #include "model.h"
+#include "sampler.h"
+#include "tokenizer.h"
+#include "transformer.h"
+
+namespace {
+
+constexpr const char* kUsage =
+    "Usage: engine <model file> [options]\n"
+    "  -p <text>    text to continue\n"
+    "  -n <count>   most tokens to produce (default: as many as fit)\n"
+    "  -t <number>  temperature, 0 = always the top choice (default 0.8)\n"
+    "  --top-p <n>  limit choices to this share of probability (default 0.9)\n"
+    "  -s <seed>    repeatable output\n"
+    "  -j <count>   threads (default: number of fast cores)\n"
+    "  -z <file>    tokenizer (default models/tokenizer.bin)\n"
+    "  --int8       use 8-bit weights\n"
+    "  --no-simd    use the plain loops\n";
+
+struct Args {
+    std::string model;
+    std::string prompt;
+    std::string tokenizer = "models/tokenizer.bin";
+    int steps = 0;
+    float temperature = 0.8f;
+    float top_p = 0.9f;
+    uint64_t seed = std::random_device{}();
+    int threads = default_thread_count();
+    bool int8 = false;
+    bool simd = true;
+};
+
+Args parse(int argc, char** argv) {
+    if (argc < 2) throw std::invalid_argument("missing model file");
+    Args args;
+    args.model = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        const std::string flag = argv[i];
+        if (flag == "--int8") { args.int8 = true; continue; }
+        if (flag == "--no-simd") { args.simd = false; continue; }
+        if (i + 1 >= argc) throw std::invalid_argument("unknown or incomplete option " + flag);
+        const std::string value = argv[++i];
+        if (flag == "-p") args.prompt = value;
+        else if (flag == "-n") args.steps = std::stoi(value);
+        else if (flag == "-t") args.temperature = std::stof(value);
+        else if (flag == "--top-p") args.top_p = std::stof(value);
+        else if (flag == "-s") args.seed = std::stoull(value);
+        else if (flag == "-j") args.threads = std::stoi(value);
+        else if (flag == "-z") args.tokenizer = value;
+        else throw std::invalid_argument("unknown option " + flag);
+    }
+    if (args.threads < 1) throw std::invalid_argument("-j must be at least 1");
+    return args;
+}
+
+void generate(const Args& args) {
+    Model model = Model::load(args.model);
+    if (args.int8) model.quantize();
+    const Tokenizer tokenizer = Tokenizer::load(args.tokenizer, model.config.vocab_size);
+    Transformer transformer(model, {args.threads, args.simd ? Kernel::Simd : Kernel::Scalar});
+    Sampler sampler(args.temperature, args.top_p, args.seed);
+
+    const std::vector<int> prompt = tokenizer.encode(args.prompt);
+    const int limit = args.steps > 0 ? std::min(args.steps, model.config.seq_len)
+                                     : model.config.seq_len;
+
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    int token = prompt[0];
+    int pos = 0;
+    while (pos < limit) {
+        std::vector<float>& scores = transformer.forward(token, pos++);
+        const int next = pos < static_cast<int>(prompt.size()) ? prompt[pos] : sampler.pick(scores);
+        if (next == Tokenizer::kStart || next == Tokenizer::kEnd) break;
+        std::cout << tokenizer.decode(token, next) << std::flush;
+        token = next;
+    }
+    const std::chrono::duration<double> seconds = Clock::now() - start;
+    std::cout << "\n";
+    std::fprintf(stderr, "\n%d tokens, %.0f tokens/sec, %.1f MB of weights\n", pos,
+                 pos / seconds.count(), model.weight_bytes() / 1e6);
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cerr << "Usage: ./engine <model file>\n";
-        return 1;
-    }
-
+    Args args;
     try {
-        Model model = load_model(argv[1]);
-        std::cout << "dim: " << model.config.dim << "\n";
-        std::cout << "n_layers: " << model.config.n_layers << "\n";
-        std::cout << "n_heads: " << model.config.n_heads << "\n";
-        std::cout << "vocab_size: " << model.config.vocab_size << "\n";
-        std::cout << "weights: " << model.weights.size() << "\n";
+        args = parse(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n" << kUsage;
+        return 2;
+    }
+    try {
+        generate(args);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;

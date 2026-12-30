@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 CXXFLAGS="-O3 -Werror"
+      - run: make test
+      - run: ./scripts/download_models.sh
+      - name: Compare with llama2.c
+        run: ./scripts/check_reference.sh
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", thread]
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test CXXFLAGS="-O1 -g -fno-sanitize-recover=all -fsanitize=${{ matrix.sanitizer }}" LDFLAGS="-fsanitize=${{ matrix.sanitizer }}"
