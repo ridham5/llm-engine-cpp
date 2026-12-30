@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>llm-engine-cpp</title>
+<title>Many stories, one engine, by Ridham Aggarwal</title>
 <style>
 :root { color-scheme: light dark; --bg:#fbfaf7; --card:#fff; --ink:#1c2430; --soft:#5b6675; --line:#dcdfe4; --go:#0b6e5f; --on-go:#fff; }
 @media (prefers-color-scheme: dark) { :root { --bg:#12161c; --card:#1a2028; --ink:#e8ebef; --soft:#9aa5b3; --line:#2e3743; --go:#4cc2ab; --on-go:#08221d; } }
@@ -12,6 +12,7 @@ body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui
 main { max-width:1080px; margin:0 auto; padding:32px 20px 48px; }
 h1 { font-size:26px; margin:0 0 4px; }
 p { margin:0; color:var(--soft); }
+a { color:var(--go); }
 form { display:flex; flex-wrap:wrap; gap:10px; margin:24px 0; }
 label { flex:1 1 320px; font-size:14px; color:var(--soft); }
 input, select { width:100%; margin-top:4px; padding:11px 12px; font:inherit; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:6px; }
@@ -30,7 +31,7 @@ article.failed { color:var(--soft); }
 <body>
 <main>
 <h1>Many stories, one engine</h1>
-<p>A 15M-parameter language model, running on the CPU in C++.</p>
+<p>A 15M-parameter language model, running on the CPU in C++. By Ridham Aggarwal. <a href="https://github.com/ridham5/llm-engine-cpp">See the code</a> or <a href="https://linkedin.com/in/ridham-aggarwal">find me on LinkedIn</a>.</p>
 <form id="form">
   <label>Start of the story<input id="prompt" value="Once upon a time" maxlength="300" autocomplete="off"></label>
   <label class="count">Stories at once<select id="count"><option>1</option><option>4</option><option selected>8</option><option>16</option></select></label>

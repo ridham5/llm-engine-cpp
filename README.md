@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml)
 
+**[Try the live demo](https://18-191-130-26.sslip.io)**, a 360M-parameter chat model on a 2-core ARM server with no GPU.
+
 A language model inference engine and server in C++20 with no dependencies. It loads a Llama-style model straight from its Hugging Face files, runs the transformer math itself, and answers many people at once.
 
 - **Engine:** KV cache, thread pool, NEON SIMD for ARM chips, int8 weights. Each speedup can be switched off, so its effect can be measured.
