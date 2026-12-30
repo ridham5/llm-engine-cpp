@@ -123,29 +123,37 @@ void dequantize_groups(const int8_t* values, const float* scales, size_t n, floa
     for (size_t i = 0; i < n; ++i) x[i] = values[i] * scales[i / kGroupSize];
 }
 
-void Input::set(const float* x, int n, bool quantized) {
+void Input::set(const float* x, int size, int count, bool quantized) {
     f32_ = x;
-    if (quantized) quantize_groups(x, n, i8_.data(), scales_.data());
+    count_ = count;
+    if (quantized) quantize_groups(x, static_cast<size_t>(size) * count, i8_.data(), scales_.data());
 }
 
 void matmul(float* out, const Matrix& m, const Input& x, ThreadPool& pool, Kernel kernel) {
     // Smallest piece worth handing to a thread, in multiplications.
     constexpr int kMinWork = 32 * 1024;
-    const int grain = std::max(1, kMinWork / m.cols);
+    const int count = x.count();
+    const int grain = std::max(1, kMinWork / (m.cols * count));
+    const size_t cols = m.cols;
+    const size_t groups = cols / kGroupSize;
 
     if (m.quantized()) {
-        const int groups = m.cols / kGroupSize;
         pool.parallel_for(m.rows, grain, [&](int begin, int end) {
-            for (int r = begin; r < end; ++r) {
-                out[r] = dot_i8(m.i8 + static_cast<size_t>(r) * m.cols,
-                                m.scales + static_cast<size_t>(r) * groups, x.i8(), x.scales(),
-                                m.cols, kernel);
+            for (size_t r = begin; r < static_cast<size_t>(end); ++r) {
+                for (int i = 0; i < count; ++i) {
+                    out[static_cast<size_t>(i) * m.rows + r] =
+                        dot_i8(m.i8 + r * cols, m.scales + r * groups, x.i8() + i * cols,
+                               x.scales() + i * groups, m.cols, kernel);
+                }
             }
         });
     } else {
         pool.parallel_for(m.rows, grain, [&](int begin, int end) {
-            for (int r = begin; r < end; ++r) {
-                out[r] = dot(m.f32 + static_cast<size_t>(r) * m.cols, x.f32(), m.cols, kernel);
+            for (size_t r = begin; r < static_cast<size_t>(end); ++r) {
+                for (int i = 0; i < count; ++i) {
+                    out[static_cast<size_t>(i) * m.rows + r] =
+                        dot(m.f32 + r * cols, x.f32() + i * cols, m.cols, kernel);
+                }
             }
         });
     }

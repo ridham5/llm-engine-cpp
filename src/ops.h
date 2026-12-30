@@ -29,23 +29,30 @@ void add_scaled(float* y, const float* x, float scale, int n, Kernel kernel);
 void quantize_groups(const float* x, size_t n, int8_t* values, float* scales);
 void dequantize_groups(const int8_t* values, const float* scales, size_t n, float* x);
 
-// A vector ready to multiply: the float32 numbers, plus an int8 copy when needed.
+// One or more vectors ready to multiply, stored back to back: the float32
+// numbers, plus an int8 copy when needed.
 class Input {
 public:
-    explicit Input(int max_size) : i8_(max_size), scales_(max_size / kGroupSize + 1) {}
-    void set(const float* x, int n, bool quantized);
+    Input(int max_size, int max_count)
+        : i8_(static_cast<size_t>(max_size) * max_count), scales_(i8_.size() / kGroupSize + 1) {}
+    void set(const float* x, int size, int count, bool quantized);
 
+    int count() const { return count_; }
     const float* f32() const { return f32_; }
     const int8_t* i8() const { return i8_.data(); }
     const float* scales() const { return scales_.data(); }
 
 private:
+    int count_ = 0;
     const float* f32_ = nullptr;
     std::vector<int8_t> i8_;
     std::vector<float> scales_;
 };
 
-// out = m * x, with the rows shared between threads.
+// out[i] = m * x[i] for every vector in x, with the rows shared between threads.
+//
+// Each row is used for the whole batch while it is still in the CPU's cache, so
+// the weights are read from memory once instead of once per vector.
 void matmul(float* out, const Matrix& m, const Input& x, ThreadPool& pool, Kernel kernel);
 
 void softmax(float* x, int n);

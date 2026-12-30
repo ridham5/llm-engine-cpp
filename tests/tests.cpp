@@ -11,9 +11,11 @@
 #include <string>
 #include <vector>
 
+#include "json.h"
 #include "model.h"
 #include "ops.h"
 #include "sampler.h"
+#include "scheduler.h"
 #include "thread_pool.h"
 #include "tokenizer.h"
 #include "transformer.h"
@@ -109,8 +111,8 @@ void matmul_matches_hand_worked_example() {
     const std::vector<float> m{1, 2, 3, 4, 5, 6};
     const std::vector<float> x{1, 0, -1};
     ThreadPool pool(1);
-    Input input(3);
-    input.set(x.data(), 3, false);
+    Input input(3, 1);
+    input.set(x.data(), 3, 1, false);
     float out[2];
     matmul(out, view(m, 2, 3), input, pool, Kernel::Scalar);
     CHECK(out[0] == -2 && out[1] == -2);
@@ -305,6 +307,116 @@ void sampler_follows_its_settings() {
     CHECK(seconds > 50 && seconds < 150);
 }
 
+// ---- many texts at once ----
+
+std::vector<int> collect(TokenStream& stream) {
+    std::vector<int> tokens;
+    while (auto token = stream.next()) tokens.push_back(*token);
+    return tokens;
+}
+
+// What one text gets with the engine to itself.
+std::vector<int> write_alone(const Model& model, const Request& r) {
+    Transformer t(model, {1, Kernel::Simd});
+    Sampler sampler(r.temperature, r.top_p, r.seed);
+    std::vector<int> text = r.prompt, generated;
+    for (int pos = 0; pos < model.config.seq_len; ++pos) {
+        auto& scores = t.forward(text[pos], pos);
+        if (pos + 1 < static_cast<int>(text.size())) continue;
+        const int token = sampler.pick(scores);
+        if (token == Tokenizer::kStart || token == Tokenizer::kEnd) break;
+        text.push_back(token);
+        generated.push_back(token);
+        if (static_cast<int>(generated.size()) == r.max_tokens) break;
+    }
+    return generated;
+}
+
+void sharing_the_engine_never_changes_the_text() {
+    TempFile file("shared.bin");
+    write_model(file.path, kTiny);
+    for (bool int8 : {false, true}) {
+        Model model = Model::load(file.path);
+        if (int8) model.quantize();
+        for (bool prefix_cache : {false, true}) {
+            // Small batches force long prompts to be read in pieces.
+            Scheduler scheduler(model, {2, Kernel::Simd}, {3, 4, 64, prefix_cache});
+            std::vector<Request> requests;
+            std::vector<std::shared_ptr<TokenStream>> streams;
+            for (int i = 0; i < 24; ++i) {
+                Request r;
+                r.prompt = {1, 10, 11, 12};  // everyone starts the same way
+                for (int k = 0; k < i % 9; ++k) r.prompt.push_back(3 + (i / 2 * 5 + k) % 47);
+                r.max_tokens = 1 + i % 40;  // some hit the end of the memory span
+                r.seed = i;
+                requests.push_back(r);
+                streams.push_back(scheduler.submit(r));
+            }
+            for (size_t i = 0; i < requests.size(); ++i) {
+                CHECK(collect(*streams[i]) == write_alone(model, requests[i]));
+            }
+            const Stats stats = scheduler.stats();
+            CHECK(stats.requests == 24);
+            CHECK((stats.reused_prompt_tokens > 0) == prefix_cache);
+        }
+    }
+}
+
+void scheduler_handles_full_queue_cancel_and_shutdown() {
+    TempFile file("queue.bin");
+    Config longer = kTiny;
+    longer.seq_len = 4096;
+    write_model(file.path, longer);
+    const Model model = Model::load(file.path);
+    auto scheduler = std::make_unique<Scheduler>(model, Options{1, Kernel::Simd},
+                                                 SchedulerOptions{1, 4, 1, true});
+    CHECK(throws([&] { scheduler->submit({}); }));
+    Request r;
+    r.prompt = {1};
+    r.max_tokens = 4000;
+    r.temperature = 2.0f;
+    r.top_p = 1.0f;
+    std::vector<std::shared_ptr<TokenStream>> streams;
+    bool was_busy = false;
+    for (int i = 0; i < 10 && !was_busy; ++i) {
+        try {
+            streams.push_back(scheduler->submit(r));
+        } catch (const Busy&) {
+            was_busy = true;
+        }
+    }
+    CHECK(was_busy);
+    for (auto& s : streams) s->cancel();
+    for (auto& s : streams) collect(*s);  // must not hang
+    auto last = scheduler->submit(r);
+    scheduler.reset();
+    collect(*last);
+}
+
+// ---- web ----
+
+void json_reads_good_input_and_rejects_bad() {
+    const Json j = Json::parse(R"( {"a": "x\n\u00e9\ud83d\ude00", "b": [1, -2.5e1, true, null], "c": {}} )");
+    CHECK(j.find("a")->string("a") == "x\n\xC3\xA9\xF0\x9F\x98\x80");
+    CHECK(j.find("missing") == nullptr);
+    CHECK(throws([&] { j.find("a")->number("a"); }));
+    for (const char* bad : {"", "{", "{\"a\":}", "[1,]", "01", "1 2", "\"\\x\"", "\"\\ud800\"",
+                            "nul", "{\"a\" 1}", "\"open", "-", "1e999"}) {
+        CHECK(throws([&] { Json::parse(bad); }));
+    }
+    CHECK(throws([] { Json::parse(std::string(100000, '[')); }));
+    CHECK(json_quote("a\"\\\n\x01") == "\"a\\\"\\\\\\n\\u0001\"");
+}
+
+void utf8_buffer_waits_for_whole_characters() {
+    Utf8Buffer b;
+    CHECK(b.add("a\xF0\x9F") == "a");
+    CHECK(b.add("\x98\x80!") == "\xF0\x9F\x98\x80!");
+    CHECK(b.add("\xFFx") == "\xEF\xBF\xBDx");
+    CHECK(b.add("\xC3").empty());
+    CHECK(b.flush() == "\xEF\xBF\xBD");
+}
+
 }  // namespace
 
 int main() {
@@ -324,6 +436,10 @@ int main() {
         TEST(starting_again_forgets_the_old_text),
         TEST(tokenizer_joins_best_pairs_first),
         TEST(sampler_follows_its_settings),
+        TEST(sharing_the_engine_never_changes_the_text),
+        TEST(scheduler_handles_full_queue_cancel_and_shutdown),
+        TEST(json_reads_good_input_and_rejects_bad),
+        TEST(utf8_buffer_waits_for_whole_characters),
     };
     int failed = 0;
     for (const auto& [name, test] : tests) {

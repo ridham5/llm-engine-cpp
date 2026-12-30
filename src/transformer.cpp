@@ -4,23 +4,41 @@
 #include <cmath>
 #include <stdexcept>
 
-Transformer::Transformer(const Model& model, Options options)
+KvCache::KvCache(const Config& c)
+    : layers_(c.n_layers),
+      seq_len_(c.seq_len),
+      kv_dim_(c.kv_dim()),
+      keys_(static_cast<size_t>(layers_) * seq_len_ * kv_dim_),
+      values_(keys_.size()) {}
+
+void KvCache::copy_from(const KvCache& other, int count) {
+    if (&other == this) return;
+    const size_t size = static_cast<size_t>(count) * kv_dim_;
+    for (int l = 0; l < layers_; ++l) {
+        std::copy_n(other.keys_.data() + at(l, 0), size, keys_.data() + at(l, 0));
+        std::copy_n(other.values_.data() + at(l, 0), size, values_.data() + at(l, 0));
+    }
+}
+
+Transformer::Transformer(const Model& model, Options options, int max_batch)
     : model_(model),
       c_(model.config),
       kernel_(options.kernel),
+      max_batch_(max_batch),
       pool_(options.threads),
-      x_(c_.dim),
-      normed_(c_.dim),
-      q_(c_.dim),
-      attended_(c_.dim),
-      projected_(c_.dim),
-      gate_(c_.hidden_dim),
-      up_(c_.hidden_dim),
-      scores_(static_cast<size_t>(c_.n_heads) * c_.seq_len),
-      logits_(c_.vocab_size),
-      input_(std::max(c_.dim, c_.hidden_dim)),
-      keys_(static_cast<size_t>(c_.n_layers) * c_.seq_len * c_.kv_dim()),
-      values_(keys_.size()) {
+      x_(static_cast<size_t>(max_batch) * c_.dim),
+      normed_(x_.size()),
+      query_(x_.size()),
+      key_(static_cast<size_t>(max_batch) * c_.kv_dim()),
+      value_(key_.size()),
+      attended_(x_.size()),
+      projected_(x_.size()),
+      gate_(static_cast<size_t>(max_batch) * c_.hidden_dim),
+      up_(gate_.size()),
+      relevance_(static_cast<size_t>(max_batch) * c_.n_heads * c_.seq_len),
+      logits_(static_cast<size_t>(max_batch) * c_.vocab_size),
+      scores_(max_batch),
+      input_(std::max(c_.dim, c_.hidden_dim), max_batch) {
     const int half = c_.head_dim() / 2;
     cos_.resize(static_cast<size_t>(c_.seq_len) * half);
     sin_.resize(cos_.size());
@@ -34,91 +52,132 @@ Transformer::Transformer(const Model& model, Options options)
 }
 
 std::vector<float>& Transformer::forward(int token, int pos) {
-    if (token < 0 || token >= c_.vocab_size) throw std::out_of_range("token out of range");
-    if (pos < 0 || pos >= c_.seq_len) throw std::out_of_range("past the model's memory span");
+    if (!own_cache_) own_cache_ = std::make_unique<KvCache>(c_);
+    forward({Step{own_cache_.get(), token, pos}});
+    return scores_[0];
+}
 
-    // Look up the token's starting description.
-    const size_t row = static_cast<size_t>(token) * c_.dim;
-    if (model_.embedding.quantized()) {
-        dequantize_groups(model_.embedding.i8 + row, model_.embedding.scales + row / kGroupSize,
-                          c_.dim, x_.data());
-    } else {
-        std::copy_n(model_.embedding.f32 + row, c_.dim, x_.data());
+void Transformer::forward(const std::vector<Step>& batch) {
+    const int count = static_cast<int>(batch.size());
+    if (count == 0) return;
+    if (count > max_batch_) throw std::length_error("batch is too large");
+    for (const Step& s : batch) {
+        if (s.token < 0 || s.token >= c_.vocab_size) throw std::out_of_range("token out of range");
+        if (s.pos < 0 || s.pos >= c_.seq_len) throw std::out_of_range("past the model's memory span");
+    }
+
+    // Look up each token's starting description.
+    for (int i = 0; i < count; ++i) {
+        const size_t start = static_cast<size_t>(batch[i].token) * c_.dim;
+        if (model_.embedding.quantized()) {
+            dequantize_groups(model_.embedding.i8 + start,
+                              model_.embedding.scales + start / kGroupSize, c_.dim,
+                              row(x_, i, c_.dim));
+        } else {
+            std::copy_n(model_.embedding.f32 + start, c_.dim, row(x_, i, c_.dim));
+        }
     }
 
     // Each layer adds what it learned on top of what was already there.
     for (int l = 0; l < c_.n_layers; ++l) {
-        attention(model_.layers[l], l, pos);
-        feed_forward(model_.layers[l]);
+        attention(batch, l);
+        feed_forward(count, model_.layers[l]);
     }
 
-    rms_norm(normed_.data(), x_.data(), model_.final_norm, c_.dim);
-    input_.set(normed_.data(), c_.dim, model_.output.quantized());
+    // Scoring all 32,000 words is slow, so only do it where someone needs it.
+    int wanted = 0;
+    for (int i = 0; i < count; ++i) {
+        if (batch[i].want_scores) {
+            rms_norm(row(normed_, wanted++, c_.dim), row(x_, i, c_.dim), model_.final_norm, c_.dim);
+        }
+    }
+    if (wanted == 0) return;
+    input_.set(normed_.data(), c_.dim, wanted, model_.output.quantized());
     matmul(logits_.data(), model_.output, input_, pool_, kernel_);
-    return logits_;
+    for (int i = count - 1, from = wanted; i >= 0; --i) {
+        if (!batch[i].want_scores) continue;
+        const float* logits = row(logits_, --from, c_.vocab_size);
+        scores_[i].assign(logits, logits + c_.vocab_size);
+    }
 }
 
-// Lets the current token pull in information from the tokens before it.
-void Transformer::attention(const Layer& layer, int layer_index, int pos) {
+// Lets each token pull in information from the tokens before it in its text.
+void Transformer::attention(const std::vector<Step>& batch, int layer_index) {
+    const Layer& layer = model_.layers[layer_index];
+    const int count = static_cast<int>(batch.size());
     const int head_dim = c_.head_dim();
     const int kv_dim = c_.kv_dim();
     const int heads_per_kv = c_.n_heads / c_.n_kv_heads;
-    const size_t layer_start = static_cast<size_t>(layer_index) * c_.seq_len * kv_dim;
-    float* keys = keys_.data() + layer_start;
-    float* values = values_.data() + layer_start;
-    float* new_key = keys + static_cast<size_t>(pos) * kv_dim;
-    float* new_value = values + static_cast<size_t>(pos) * kv_dim;
 
-    // Only this token's key and value are computed. The rest are in the cache.
-    rms_norm(normed_.data(), x_.data(), layer.attention_norm, c_.dim);
-    input_.set(normed_.data(), c_.dim, layer.query.quantized());
-    matmul(q_.data(), layer.query, input_, pool_, kernel_);
-    matmul(new_key, layer.key, input_, pool_, kernel_);
-    matmul(new_value, layer.value, input_, pool_, kernel_);
-    rotate(q_.data(), c_.n_heads, pos);
-    rotate(new_key, c_.n_kv_heads, pos);
+    // Only the new tokens' keys and values are computed. The rest are in the cache.
+    for (int i = 0; i < count; ++i) {
+        rms_norm(row(normed_, i, c_.dim), row(x_, i, c_.dim), layer.attention_norm, c_.dim);
+    }
+    input_.set(normed_.data(), c_.dim, count, layer.query.quantized());
+    matmul(query_.data(), layer.query, input_, pool_, kernel_);
+    matmul(key_.data(), layer.key, input_, pool_, kernel_);
+    matmul(value_.data(), layer.value, input_, pool_, kernel_);
+
+    // Store them all before anyone reads, so tokens of one text see each other.
+    for (int i = 0; i < count; ++i) {
+        const Step& s = batch[i];
+        rotate(row(query_, i, c_.dim), c_.n_heads, s.pos);
+        rotate(row(key_, i, kv_dim), c_.n_kv_heads, s.pos);
+        std::copy_n(row(key_, i, kv_dim), kv_dim, s.cache->key(layer_index, s.pos));
+        std::copy_n(row(value_, i, kv_dim), kv_dim, s.cache->value(layer_index, s.pos));
+    }
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    pool_.parallel_for(c_.n_heads, 1, [&](int begin, int end) {
-        for (int h = begin; h < end; ++h) {
-            const float* query = q_.data() + h * head_dim;
-            const int kv_offset = h / heads_per_kv * head_dim;
-            float* scores = scores_.data() + static_cast<size_t>(h) * c_.seq_len;
+    pool_.parallel_for(count * c_.n_heads, 1, [&](int begin, int end) {
+        for (int job = begin; job < end; ++job) {
+            const int i = job / c_.n_heads;
+            const int head = job % c_.n_heads;
+            const int pos = batch[i].pos;
+            const int kv_offset = head / heads_per_kv * head_dim;
+            const float* keys = batch[i].cache->key(layer_index, 0) + kv_offset;
+            const float* values = batch[i].cache->value(layer_index, 0) + kv_offset;
+            const float* query = row(query_, i, c_.dim) + head * head_dim;
+            float* relevance = row(relevance_, job, c_.seq_len);
 
             // How relevant is each earlier token to this one?
             for (int t = 0; t <= pos; ++t) {
-                const float* key = keys + static_cast<size_t>(t) * kv_dim + kv_offset;
-                scores[t] = dot(query, key, head_dim, kernel_) * scale;
+                relevance[t] =
+                    dot(query, keys + static_cast<size_t>(t) * kv_dim, head_dim, kernel_) * scale;
             }
-            softmax(scores, pos + 1);
+            softmax(relevance, pos + 1);
 
             // Blend their values, weighted by relevance.
-            float* out = attended_.data() + h * head_dim;
+            float* out = row(attended_, i, c_.dim) + head * head_dim;
             std::fill_n(out, head_dim, 0.0f);
             for (int t = 0; t <= pos; ++t) {
-                const float* value = values + static_cast<size_t>(t) * kv_dim + kv_offset;
-                add_scaled(out, value, scores[t], head_dim, kernel_);
+                add_scaled(out, values + static_cast<size_t>(t) * kv_dim, relevance[t], head_dim,
+                           kernel_);
             }
         }
     });
 
-    input_.set(attended_.data(), c_.dim, layer.attention_out.quantized());
+    input_.set(attended_.data(), c_.dim, count, layer.attention_out.quantized());
     matmul(projected_.data(), layer.attention_out, input_, pool_, kernel_);
-    add_scaled(x_.data(), projected_.data(), 1.0f, c_.dim, kernel_);
+    add_scaled(x_.data(), projected_.data(), 1.0f, count * c_.dim, kernel_);
 }
 
-// Processes the token on its own: down(silu(gate(x)) * up(x)).
-void Transformer::feed_forward(const Layer& layer) {
-    rms_norm(normed_.data(), x_.data(), layer.ffn_norm, c_.dim);
-    input_.set(normed_.data(), c_.dim, layer.gate.quantized());
+// Processes each token on its own: down(silu(gate(x)) * up(x)).
+void Transformer::feed_forward(int count, const Layer& layer) {
+    for (int i = 0; i < count; ++i) {
+        rms_norm(row(normed_, i, c_.dim), row(x_, i, c_.dim), layer.ffn_norm, c_.dim);
+    }
+    input_.set(normed_.data(), c_.dim, count, layer.gate.quantized());
     matmul(gate_.data(), layer.gate, input_, pool_, kernel_);
     matmul(up_.data(), layer.up, input_, pool_, kernel_);
-    for (int i = 0; i < c_.hidden_dim; ++i) {
-        gate_[i] = gate_[i] / (1.0f + std::exp(-gate_[i])) * up_[i];
-    }
-    input_.set(gate_.data(), c_.hidden_dim, layer.down.quantized());
+    pool_.parallel_for(count, 1, [&](int begin, int end) {
+        for (size_t i = static_cast<size_t>(begin) * c_.hidden_dim;
+             i < static_cast<size_t>(end) * c_.hidden_dim; ++i) {
+            gate_[i] = gate_[i] / (1.0f + std::exp(-gate_[i])) * up_[i];
+        }
+    });
+    input_.set(gate_.data(), c_.hidden_dim, count, layer.down.quantized());
     matmul(projected_.data(), layer.down, input_, pool_, kernel_);
-    add_scaled(x_.data(), projected_.data(), 1.0f, c_.dim, kernel_);
+    add_scaled(x_.data(), projected_.data(), 1.0f, count * c_.dim, kernel_);
 }
 
 // RoPE: turns each pair of numbers by an angle that depends on the position,

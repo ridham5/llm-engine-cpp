@@ -11,12 +11,14 @@ override CXXFLAGS += -march=armv8.2-a+dotprod
 endif
 
 BUILD := build
-LIB   := $(addprefix $(BUILD)/,model.o ops.o thread_pool.o tokenizer.o transformer.o)
+LIB   := $(addprefix $(BUILD)/,model.o ops.o thread_pool.o tokenizer.o transformer.o scheduler.o json.o http.o)
 
-.PHONY: all test bench models clean
-all: $(BUILD)/engine $(BUILD)/bench $(BUILD)/tests
+.PHONY: all test bench serve models clean
+all: $(BUILD)/engine $(BUILD)/server $(BUILD)/bench $(BUILD)/tests
 
 $(BUILD)/engine: $(BUILD)/main.o $(LIB)
+	$(CXX) $^ $(LDFLAGS) -o $@
+$(BUILD)/server: $(BUILD)/server.o $(LIB)
 	$(CXX) $^ $(LDFLAGS) -o $@
 $(BUILD)/bench: $(BUILD)/bench.o $(LIB)
 	$(CXX) $^ $(LDFLAGS) -o $@
@@ -34,6 +36,8 @@ models:
 	./scripts/download_models.sh
 test: $(BUILD)/tests
 	$(BUILD)/tests
+serve: $(BUILD)/server
+	$(BUILD)/server models/stories15M.bin
 bench: $(BUILD)/bench
 	./scripts/benchmark.sh
 clean:

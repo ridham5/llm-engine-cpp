@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-engine-cpp</title>
+<style>
+:root { color-scheme: light dark; --bg:#fbfaf7; --card:#fff; --ink:#1c2430; --soft:#5b6675; --line:#dcdfe4; --go:#0b6e5f; --on-go:#fff; }
+@media (prefers-color-scheme: dark) { :root { --bg:#12161c; --card:#1a2028; --ink:#e8ebef; --soft:#9aa5b3; --line:#2e3743; --go:#4cc2ab; --on-go:#08221d; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+main { max-width:1080px; margin:0 auto; padding:32px 20px 48px; }
+h1 { font-size:26px; margin:0 0 4px; }
+p { margin:0; color:var(--soft); }
+form { display:flex; flex-wrap:wrap; gap:10px; margin:24px 0; }
+label { flex:1 1 320px; font-size:14px; color:var(--soft); }
+input, select { width:100%; margin-top:4px; padding:11px 12px; font:inherit; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:6px; }
+label.count { flex:0 0 150px; }
+button { align-self:end; padding:12px 22px; font:inherit; font-weight:600; color:var(--on-go); background:var(--go); border:0; border-radius:6px; cursor:pointer; }
+:focus-visible { outline:3px solid var(--go); outline-offset:2px; }
+dl { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:16px; margin:0 0 24px; padding:16px 0; border-block:1px solid var(--line); }
+dt { font-size:14px; color:var(--soft); }
+dd { margin:0; font-size:28px; font-weight:600; font-variant-numeric:tabular-nums; }
+#texts { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:12px; }
+article { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:12px 14px; font-size:15px; white-space:pre-wrap; overflow-wrap:anywhere; min-height:120px; }
+article b { color:var(--go); }
+article.failed { color:var(--soft); }
+</style>
+</head>
+<body>
+<main>
+<h1>Many stories, one engine</h1>
+<p>A 15M-parameter language model, running on the CPU in C++.</p>
+<form id="form">
+  <label>Start of the story<input id="prompt" value="Once upon a time" maxlength="300" autocomplete="off"></label>
+  <label class="count">Stories at once<select id="count"><option>1</option><option>4</option><option selected>8</option><option>16</option></select></label>
+  <button id="go">Write</button>
+</form>
+<dl>
+  <div><dt>Tokens per second</dt><dd id="speed">0</dd></div>
+  <div><dt>Being written now</dt><dd id="active">0</dd></div>
+  <div><dt>Waiting in line</dt><dd id="waiting">0</dd></div>
+  <div><dt>Prompt work reused</dt><dd id="reused">0%</dd></div>
+</dl>
+<div id="texts"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let stop = new AbortController();
+
+// All the stories come over one connection, because browsers allow only six.
+async function write(prompt, boxes, signal) {
+  const texts = boxes.map(box => {
+    const start = document.createElement('b');
+    start.textContent = prompt;
+    const text = document.createTextNode('');
+    box.replaceChildren(start, text);
+    return text;
+  });
+  try {
+    const response = await fetch('v1/completions', {
+      method: 'POST', signal, headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt, n: boxes.length, stream: true})
+    });
+    if (!response.ok) throw new Error((await response.json()).error.message);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '', finished = false;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      const events = (pending + value).split('\n\n');
+      pending = events.pop();
+      for (const event of events) {
+        const data = event.slice(6);
+        if (data === '[DONE]') { finished = true; continue; }
+        const {index, text} = JSON.parse(data).choices[0];
+        texts[index].data += text;
+      }
+    }
+    if (!finished) throw new Error('the connection was lost');
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    boxes[0].classList.add('failed');
+    texts[0].data += '\nCould not finish: ' + error.message;
+  }
+}
+
+$('form').addEventListener('submit', event => {
+  event.preventDefault();
+  stop.abort();
+  stop = new AbortController();
+  const boxes = Array.from({length: Number($('count').value)}, () => document.createElement('article'));
+  $('texts').replaceChildren(...boxes);
+  write($('prompt').value, boxes, stop.signal);
+});
+
+let last = null;
+async function refresh() {
+  try {
+    const now = {time: performance.now(), ...await (await fetch('stats')).json()};
+    if (last) {
+      const speed = (now.generated_tokens - last.generated_tokens) / (now.time - last.time) * 1000;
+      $('speed').textContent = Math.round(speed).toLocaleString('en');
+    }
+    $('active').textContent = now.active;
+    $('waiting').textContent = now.waiting;
+    $('reused').textContent =
+      (now.prompt_tokens ? Math.round(100 * now.reused_prompt_tokens / now.prompt_tokens) : 0) + '%';
+    last = now;
+  } catch { last = null; }
+  setTimeout(refresh, 500);
+}
+refresh();
+</script>
+</body>
+</html>
