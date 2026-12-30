@@ -2,13 +2,33 @@
 
 [![CI](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/ridham5/llm-engine-cpp/actions/workflows/ci.yml)
 
-**[Try the live demo](https://18-191-130-26.sslip.io)**, a 360M-parameter chat model on a 2-core ARM server with no GPU.
+A language model inference engine and server in C++20 with no dependencies. It loads a Llama-style chat model straight from its Hugging Face files, runs the transformer math itself, and answers many people at once.
 
-A language model inference engine and server in C++20 with no dependencies. It loads a Llama-style model straight from its Hugging Face files, runs the transformer math itself, and answers many people at once.
+**[Chat with it](https://18-191-130-26.sslip.io)** · **[Watch it race plain code](https://18-191-130-26.sslip.io/race)** (both run on a 2-core ARM server with no GPU)
+
+![Eight stories written by plain code and by this engine, side by side](docs/race.gif)
+
+*One real run on a MacBook Air (M1) with a 15M-parameter story model, played back at its real speed.*
+
+## Results
+
+Apple M1, no GPU, 360M-parameter chat model:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Writing speed: plain loops, then SIMD, threads and int8 | 3.3 tokens/sec | **117 tokens/sec** | **35x** |
+| Wait for the first word with 8 users: one at a time, then batched | 9.4 s | **43 ms** | **219x shorter** |
+| Total speed with 8 users: one at a time, then batched | 76 tokens/sec | **246 tokens/sec** | **3.2x** |
+| Weights in memory: float32, then int8 | 1,447 MB | **407 MB** | **72% smaller** |
+
+Next to [llama.cpp](https://github.com/ggml-org/llama.cpp) on the same model, chip and thread count, both on the CPU with 8-bit weights, it writes at **85%** of the speed and reads prompts at **60%**. [Full results](#benchmarks)
+
+## What's inside
 
 - **Engine:** KV cache, thread pool, NEON SIMD for ARM chips, int8 weights. Each speedup can be switched off, so its effect can be measured.
-- **Server:** continuous batching, prefix caching, streaming HTTP API, live metrics.
-- **Measured on an M1:** 16.9x faster than plain loops, and with 8 users the first token arrives in 5 ms instead of 721 ms.
+- **Server:** continuous batching, prefix caching, streaming HTTP API in OpenAI's format, Prometheus metrics, visitor limits.
+- **Checked against others:** the same words as llama2.c on 5 prompts, and the same tokens as Hugging Face's tokenizer on 8,972 texts.
+- **Deployed:** Docker and Caddy (HTTPS) on AWS.
 
 ## Try it
 
@@ -54,41 +74,71 @@ DOMAIN=your.domain docker compose up -d --build
 
 ## Benchmarks
 
-Measured on a MacBook with an Apple M1 (macOS 27.2.1, Apple clang 21, `-O3`) with the 15M-parameter story model.
+Measured on a MacBook Air with an Apple M1 (macOS 27.2.1, Apple clang 21.0.0, `-O3`), using its 4 fast cores and no GPU. The complete output is in [`results/`](results).
+
+This laptop has no fan and slows down as it warms up, so later tables show lower speeds than earlier ones. Comparisons inside the first three tables take turns to keep that fair. In "Many users" the batched runs came first, which favours them by a few percent.
 
 ### One text
 
-256 tokens per run, median of 5 runs.
+SmolLM2-360M-Instruct, 64 tokens per run, median of 3 runs:
+
+| Version | Tokens/sec | Speedup | Weights |
+|---|---:|---:|---:|
+| Plain loops, 1 thread | 3.3 | 1.0x | 1447.3 MB |
+| + SIMD | 34 | 10.3x | 1447.3 MB |
+| + 4 threads | 39 | 12.0x | 1447.3 MB |
+| + int8 weights | 117 | 35.5x | 407.2 MB |
+
+The 15M-parameter story model, 256 tokens per run, median of 5 runs:
 
 | Version | Tokens/sec | Speedup | Weights |
 |---|---:|---:|---:|
 | Plain loops, 1 thread | 115 | 1.0x | 60.8 MB |
-| + SIMD | 728 | 6.3x | 60.8 MB |
-| + 4 threads | 799 | 6.9x | 60.8 MB |
-| + int8 weights | **1,948** | **16.9x** | **17.1 MB** |
+| + SIMD | 710 | 6.2x | 60.8 MB |
+| + 4 threads | 812 | 7.1x | 60.8 MB |
+| + int8 weights | 2,089 | 18.2x | 17.1 MB |
 
 - "Plain loops" is the same code with SIMD off, built with the same flags.
-- For reference, llama2.c reaches 722 tokens/sec on the same machine with 1 thread and float32 (`-O3 -ffast-math`). This engine reaches 710 to 728 in that setup.
-- int8 costs little quality: over 435 tokens the loss goes from 1.7153 to 1.7166, and the top choice is the same 98.4% of the time.
-- More threads stop helping early. int8 speed is 1,457 with 1 thread, 1,938 with 4 and 1,182 with 8.
+- llama2.c reaches 687 tokens/sec with the story model on 1 thread with float32 (`-O3 -ffast-math`). This engine reaches 710 in that setup.
+- int8 costs little quality: over 435 tokens of stories the loss goes from 1.7153 to 1.7160, and the top choice is the same 98.4% of the time.
+- More threads stop helping early. int8 speed on the story model is 1,879 with 1 thread, 2,003 with 2 and 815 with all 8 cores, where the 4 slow cores hold the others back.
+
+### Against llama.cpp
+
+Same model, both on the CPU with 8-bit weights and 4 threads, llama.cpp b13843. The two take turns, median of 5 rounds:
+
+| | This engine | llama.cpp | Ratio |
+|---|---:|---:|---:|
+| Writing 128 tokens, tokens/sec | 94 | 111 | 85% |
+| Reading a 128-token prompt, tokens/sec | 458 | 758 | 60% |
+
+llama.cpp is ahead on both. Part of the gap is memory traffic: its 8-bit format stores the scales at half size, so there is about 6% less to read for every token.
 
 ### Many users
 
-Each user sends 5 requests of up to 200 tokens, one after another. "Batched" runs up to 8 texts together, "one at a time" is the same server with `--slots 1`.
+"Batched" runs up to 8 texts together. "One at a time" is the same server with `--slots 1`. First-token times are medians.
+
+SmolLM2-360M-Instruct, each user sends 3 requests for up to 128 tokens, one after another:
 
 | Users | Batched, tokens/sec | One at a time, tokens/sec | Batched, first token | One at a time, first token |
 |---:|---:|---:|---:|---:|
-| 1 | 1,541 | 1,677 | 1 ms | 1 ms |
-| 2 | 2,041 | 1,715 | 2 ms | 105 ms |
-| 4 | 2,108 | 1,714 | 4 ms | 303 ms |
-| 8 | **2,775** | 1,718 | **5 ms** | 721 ms |
-| 16 | 2,882 | 1,715 | 509 ms | 1,596 ms |
+| 1 | 87 | 81 | 20 ms | 21 ms |
+| 4 | 158 | 82 | 30 ms | 3.6 s |
+| 8 | 246 | 76 | 43 ms | 9.4 s |
 
-First-token times are medians. With 16 users, half of them wait for one of the 8 slots.
+The story model, each user sends 5 requests for up to 200 tokens:
+
+| Users | Batched, tokens/sec | One at a time, tokens/sec | Batched, first token | One at a time, first token |
+|---:|---:|---:|---:|---:|
+| 1 | 1,072 | 1,095 | 2 ms | 2 ms |
+| 2 | 1,449 | 1,030 | 3 ms | 176 ms |
+| 4 | 1,531 | 1,169 | 3 ms | 414 ms |
+| 8 | 2,142 | 1,103 | 4 ms | 1.1 s |
+| 16 | 2,005 | 1,153 | 678 ms | 2.3 s |
 
 ### Run them yourself
 
-`make bench` runs the first set, including [llama2.c](https://github.com/karpathy/llama2.c), and saves a report in `results/`. For the second, start `./build/server models/stories15M.bin --slots 8` and run `./scripts/load_test.py`.
+`./scripts/benchmark_all.sh` runs everything above and saves the report in `results/`. It downloads the models, and builds llama.cpp for the comparison. `make bench` runs only the story model.
 
 ## How it works
 
@@ -120,6 +170,7 @@ text -> tokenizer -> [ attention -> feed-forward ] x layers -> scores -> sampler
 - **Same text, busy or not.** A request gets exactly the same tokens alone or alongside others. The tests check this.
 - **Threads take small chunks.** Apple chips mix fast and slow cores. With equal shares, every step would wait for the slowest core.
 - **Threads wait in a short loop before sleeping.** Jobs arrive microseconds apart, and waking a sleeping thread takes longer than most of them.
+- **Eight dot products at a time.** A single one mostly waits for its own running total. Working on two rows and four texts together keeps the chip busy, and each row is loaded once for all four.
 - **int8 in groups of 32.** Each group has its own scale, so one large weight only affects its own group. Norm weights stay float32 because they are tiny and sensitive.
 
 ## Tests
@@ -143,4 +194,3 @@ CI runs both on x86 Linux, ARM Linux and macOS, plus the unit tests under Addres
 
 - Chat models: [SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) by Hugging Face (Apache 2.0).
 - Story model, its file format and reference output: [llama2.c](https://github.com/karpathy/llama2.c) by Andrej Karpathy (MIT).
-- Built with AI assistance (Claude).

@@ -17,7 +17,6 @@
 
 namespace {
 
-constexpr int kRounds = 5;
 
 struct Setup {
     std::string name;
@@ -43,12 +42,12 @@ double tokens_per_second(Transformer& t, int tokens) {
 
 // Runs the setups in turn, round after round. A fanless laptop slows down as it
 // heats up, and this way every setup gets its share of the slow rounds.
-void measure(std::vector<Setup>& setups) {
-    for (int round = 0; round < kRounds; ++round) {
+void measure(std::vector<Setup>& setups, int tokens = 256, int rounds = 5) {
+    for (int round = 0; round < rounds; ++round) {
         for (Setup& s : setups) {
             Transformer t(*s.model, s.options);
             tokens_per_second(t, 16);  // warm up
-            s.speeds.push_back(tokens_per_second(t, std::min(256, s.model->config.seq_len)));
+            s.speeds.push_back(tokens_per_second(t, std::min(tokens, s.model->config.seq_len)));
         }
     }
 }
@@ -76,27 +75,30 @@ Quality read_stories(const Model& model, const Tokenizer& tokenizer,
     return q;
 }
 
-void run(const std::string& model_path, const std::string& tokenizer_path,
-         const std::string& stories_path) {
-    const Model f32 = Model::load(model_path, 2048);
-    Model i8 = Model::load(model_path, 2048);
-    i8.quantize();
+// Turns on one speedup after another.
+void print_steps(const Model& f32, const Model& i8, int tokens, int rounds) {
     const int threads = default_thread_count();
-    const std::string t = std::to_string(threads);
-
     std::vector<Setup> steps{
         {"Plain loops, 1 thread", &f32, {1, Kernel::Scalar}},
         {"+ SIMD", &f32, {1, Kernel::Simd}},
-        {"+ " + t + " threads", &f32, {threads, Kernel::Simd}},
+        {"+ " + std::to_string(threads) + " threads", &f32, {threads, Kernel::Simd}},
         {"+ int8 weights", &i8, {threads, Kernel::Simd}},
     };
     if (!simd_available()) std::fprintf(stderr, "Note: no NEON here, SIMD rows use plain loops\n");
-    measure(steps);
+    measure(steps, tokens, rounds);
     std::printf("### Speed\n\n| Version | Tokens/sec | Speedup | Weights |\n|---|---:|---:|---:|\n");
     for (const Setup& s : steps) {
-        std::printf("| %s | %.0f | %.1fx | %.1f MB |\n", s.name.c_str(), s.median(),
-                    s.median() / steps[0].median(), s.model->weight_bytes() / 1e6);
+        std::printf("| %s | %.*f | %.1fx | %.1f MB |\n", s.name.c_str(), s.median() < 20 ? 1 : 0,
+                    s.median(), s.median() / steps[0].median(), s.model->weight_bytes() / 1e6);
     }
+}
+
+void run(const std::string& model_path, const std::string& tokenizer_path,
+         const std::string& stories_path) {
+    const Model f32 = Model::load(model_path, 2048);
+    const Model i8 = Model::load(model_path, 2048, true);
+    const int threads = default_thread_count();
+    print_steps(f32, i8, 256, 5);
 
     const int cores = static_cast<int>(std::thread::hardware_concurrency());
     std::vector<Setup> scaling;
@@ -129,15 +131,47 @@ void run(const std::string& model_path, const std::string& tokenizer_path,
     std::printf("| Same top choice | | %.1f%% |\n", 100.0 * same / a.choices.size());
 }
 
+// Reads a prompt in batches, the way the server does.
+double prompt_tokens_per_second(Transformer& t, const Config& config, int tokens) {
+    KvCache cache(config);
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<Step> batch;
+    for (int pos = 0; pos < tokens; ++pos) {
+        const bool last = pos + 1 == tokens;
+        batch.push_back({&cache, 1 + pos * 7919 % (config.vocab_size - 1), pos, last});
+        if (last || static_cast<int>(batch.size()) == t.max_batch()) {
+            t.forward(batch);
+            batch.clear();
+        }
+    }
+    const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+    return tokens / seconds.count();
+}
+
+// One round for scripts/compare_llamacpp.sh: "<prompt tokens/sec> <new tokens/sec>".
+void run_once(const std::string& model_path, int threads) {
+    constexpr int kTokens = 128;
+    const Model model = Model::load(model_path, 512, true);
+    Transformer t(model, {threads, Kernel::Simd}, 32);
+    tokens_per_second(t, 16);  // warm up
+    const double prompt = prompt_tokens_per_second(t, model.config, kTokens);
+    std::printf("%.1f %.1f\n", prompt, tokens_per_second(t, kTokens));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::cerr << "Usage: bench <model> <tokenizer> <stories.txt>\n";
+    const bool steps = argc == 3 && std::string(argv[1]) == "--steps";
+    if (argc != 4 && !steps) {
+        std::cerr << "Usage: bench <model> <tokenizer> <stories.txt>\n"
+                     "       bench --steps <model>\n"
+                     "       bench --once <model> <threads>\n";
         return 2;
     }
     try {
-        run(argv[1], argv[2], argv[3]);
+        if (steps) print_steps(Model::load(argv[2], 512), Model::load(argv[2], 512, true), 64, 3);
+        else if (std::string(argv[1]) == "--once") run_once(argv[2], std::stoi(argv[3]));
+        else run(argv[1], argv[2], argv[3]);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;

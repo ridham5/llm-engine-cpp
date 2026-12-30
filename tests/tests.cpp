@@ -110,6 +110,40 @@ float largest_difference(const std::vector<float>& a, const std::vector<float>& 
 
 // ---- math ----
 
+// The int8 matmul works on up to eight pairs at once. However many rows, vectors and
+// threads there are, each answer must equal that row and vector done alone.
+void int8_tiles_match_single_dot_products() {
+    constexpr int kCols = 96;
+    for (const int rows : {1, 2, 3, 4, 7, 21}) {
+        const std::vector<float> weights = random_floats(static_cast<size_t>(rows) * kCols, 5);
+        std::vector<int8_t> values(weights.size());
+        std::vector<float> scales(weights.size() / kGroupSize);
+        quantize_groups(weights.data(), weights.size(), values.data(), scales.data());
+        Matrix m;
+        m.rows = rows;
+        m.cols = kCols;
+        m.i8 = values.data();
+        m.scales = scales.data();
+        for (const int count : {1, 3, 4, 5, 9}) {
+            const std::vector<float> vectors = random_floats(static_cast<size_t>(count) * kCols, 6);
+            Input input(kCols, count);
+            input.set(vectors.data(), kCols, count, true);
+            for (const int threads : {1, 3}) {
+                ThreadPool pool(threads);
+                std::vector<float> out(static_cast<size_t>(rows) * count);
+                matmul(out.data(), m, input, pool, Kernel::Simd);
+                for (int v = 0; v < count; ++v) {
+                    for (int r = 0; r < rows; ++r) {
+                        CHECK(out[v * rows + r] ==
+                              dot_i8(m.i8 + r * kCols, m.scales + r * 3, input.i8() + v * kCols,
+                                     input.scales() + v * 3, kCols, Kernel::Simd));
+                    }
+                }
+            }
+        }
+    }
+}
+
 void matmul_matches_hand_worked_example() {
     const std::vector<float> m{1, 2, 3, 4, 5, 6};
     const std::vector<float> x{1, 0, -1};
@@ -560,6 +594,7 @@ int main() {
 #define TEST(name) {#name, name}
     const std::vector<std::pair<const char*, std::function<void()>>> tests{
         TEST(matmul_matches_hand_worked_example),
+        TEST(int8_tiles_match_single_dot_products),
         TEST(simd_matches_scalar_for_every_length),
         TEST(int8_simd_matches_scalar_even_at_the_limits),
         TEST(softmax_adds_to_one_and_survives_large_values),
